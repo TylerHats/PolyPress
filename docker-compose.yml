@@ -17,6 +17,6 @@ services:
       # Recommended production hardening environment variables:
       # - POLYPRESS_MASTER_KEY=<generate with: python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())">
       # - JWT_SECRET_KEY=<generate a strong random 64-char secret>
-      # - FORWARDED_ALLOW_IPS=127.0.0.1,::1  # Or set to your trusted reverse-proxy IP/CIDR
+      # - FORWARDED_ALLOW_IPS=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16  # Default proxy allowlist; tighten to exact proxy IP if needed
       # - CORS_ALLOW_ORIGINS=https://your-domain.example.com
     restart: unless-stopped

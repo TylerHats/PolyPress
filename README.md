@@ -61,11 +61,10 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ip
 
 ### 3. Docker Compose Deployment
 ```bash
-mkdir -p data backups certs branding && chown -R 1000:1000 data backups certs branding
 docker compose up -d
 ```
 
-> **Note:** The Docker container runs as the unprivileged `polypress` user (UID `1000`). For production deployments behind a reverse proxy, set `POLYPRESS_MASTER_KEY`, `JWT_SECRET_KEY`, `CORS_ALLOW_ORIGINS`, and `FORWARDED_ALLOW_IPS` in `docker-compose.yml` (see [DOCKER_README.md](DOCKER_README.md) and the [Installation & Setup Wiki](https://github.com/TylerHats/PolyPress/wiki/Installation-and-Setup)).
+> **Note:** On startup, the Docker entrypoint automatically aligns permissions on persistent volumes (`/app/data`, `/app/backups`, `/app/certs`, `/app/branding`) and drops privileges via `su-exec` to the unprivileged `polypress` user (UID `1000`), ensuring seamless upgrades from pre-v1.11.0 root-owned volumes. If overriding `--user 1000:1000`, pre-create bind mounts owned by UID `1000` (`chown -R 1000:1000 data backups certs branding`). For production deployments behind a reverse proxy, review `POLYPRESS_MASTER_KEY`, `JWT_SECRET_KEY`, `CORS_ALLOW_ORIGINS`, and `FORWARDED_ALLOW_IPS` in `docker-compose.yml` (see [DOCKER_README.md](DOCKER_README.md) and the [Installation & Setup Wiki](https://github.com/TylerHats/PolyPress/wiki/Installation-and-Setup)).
 
 Open http://localhost:8000 in your browser to go through the First-Open setup wizard.
 

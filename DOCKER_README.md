@@ -2,7 +2,7 @@
 
 PolyPress is a self-hosted, multi-tenant email newsletter platform and direct MTA featuring high-throughput multi-domain SMTP connection pooling, automated bot/security scanner protection, MultiFernet encryption at rest for stored credentials, HMAC-signed VERP bounce correlation with a tenant-wide global suppression list, durable outbound webhooks with replay-resistant signatures, a pre-flight deliverability linter, a visual block designer, outbox queue management, and a non-root (`UID 1000`) multi-arch container runtime.
 
-This repository hosts the official Docker image (`v1.11.0`) for PolyPress.
+This repository hosts the official Docker image (`v1.11.1`) for PolyPress.
 
 ### Supported Platforms
 
@@ -36,17 +36,17 @@ services:
       # Optional production secrets & proxy settings:
       # - POLYPRESS_MASTER_KEY=<32-byte URL-safe base64 Fernet key>
       # - JWT_SECRET_KEY=<strong random secret>
-      # - FORWARDED_ALLOW_IPS=127.0.0.1,::1
+      # - FORWARDED_ALLOW_IPS=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
       # - CORS_ALLOW_ORIGINS=https://newsletter.yourdomain.com
     restart: unless-stopped
 ```
 
-> **Note (Non-Root Container UID 1000):** The container runs as the unprivileged `polypress` user (UID `1000`). If bind-mounting host directories (`./data`, `./backups`, `./certs`, `./branding`), ensure they are writable by UID `1000`:
+> **Note (Non-Root Runtime UID 1000):** The container drops privileges via `su-exec` to the unprivileged `polypress` user (UID `1000`) at startup and automatically migrates permissions on `/app/data`, `/app/backups`, `/app/certs`, and `/app/branding` from older root-owned upgrades. If you explicitly override `--user 1000:1000`, ensure host bind-mounts are writable by UID `1000`:
 > ```bash
 > mkdir -p data backups certs branding && chown -R 1000:1000 data backups certs branding
 > ```
 
-> **Reverse Proxies & Security Environment Variables:** Set `POLYPRESS_MASTER_KEY` (Fernet key for encrypting stored SMTP/IMAP/DKIM/OIDC/TOTP secrets), `JWT_SECRET_KEY`, `CORS_ALLOW_ORIGINS` (your public origin URL), and `FORWARDED_ALLOW_IPS` (explicit reverse proxy IP/CIDR on your Docker network) when running behind a proxy.
+> **Reverse Proxies & Security Environment Variables:** Set `POLYPRESS_MASTER_KEY` (Fernet key for encrypting stored SMTP/IMAP/DKIM/OIDC/TOTP secrets), `JWT_SECRET_KEY`, `CORS_ALLOW_ORIGINS` (your public origin URL), and `FORWARDED_ALLOW_IPS` (defaults to loopback + private RFC 1918 proxy ranges in Docker) when running behind a proxy.
 
 ### Running the Container
 
@@ -81,7 +81,7 @@ To ensure your database and assets are not lost when updating or restarting the 
 
 *   `POLYPRESS_MASTER_KEY`: Fernet key (or comma-separated keys for seamless rotation) used to encrypt stored SMTP/IMAP/DKIM/OIDC/TOTP/webhook secrets at rest. If omitted, PolyPress generates an `0o600` `.polypress_master.key` file next to the database.
 *   `JWT_SECRET_KEY`: Signing secret for session JWTs, HMAC tracking/unsubscribe links, and VERP bounce tokens. If omitted, PolyPress generates an `0o600` `.polypress_secret` file.
-*   `FORWARDED_ALLOW_IPS`: Trusted reverse-proxy IPs/CIDRs for `X-Forwarded-For` and `X-Forwarded-Proto`. Defaults to `127.0.0.1,::1`—set this to your reverse proxy IP/subnet on Docker bridge networks (e.g. `172.16.0.0/12`).
+*   `FORWARDED_ALLOW_IPS`: Trusted reverse-proxy IPs/CIDRs for `X-Forwarded-For` and `X-Forwarded-Proto`. Defaults in Docker to `127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` so reverse proxies continue forwarding client IPs and HTTPS scheme safely; tighten to your exact proxy IP if needed.
 *   `CORS_ALLOW_ORIGINS`: Comma-separated allowed browser origins for CORS (e.g. `https://newsletter.yourdomain.com`).
 *   `POLYPRESS_ALLOW_LOCAL_MAIL=true`: Permit loopback SMTP/IMAP relay hosts (`127.0.0.1`, `::1`).
 *   `POLYPRESS_ALLOW_PRIVATE_WEBHOOKS=true`: Permit private/loopback targets for outbound webhook subscriptions and external backup URLs.

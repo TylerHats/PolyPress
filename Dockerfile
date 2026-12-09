@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1
 ENV PORT=8000
 ENV PYTHONPATH=/app/backend
 ENV POLYPRESS_DOCKER=1
-ENV FORWARDED_ALLOW_IPS="127.0.0.1,::1"
+ENV FORWARDED_ALLOW_IPS="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 ARG POLYPRESS_VERSION=""
 ARG POLYPRESS_COMMIT=""
@@ -17,10 +17,10 @@ ENV POLYPRESS_COMMIT=${POLYPRESS_COMMIT}
 # Set the working directory in the container
 WORKDIR /app
 
-# Upgrade system packages and install dependencies (like Git, which PolyPress uses for self-updating and version tracking)
+# Upgrade system packages and install dependencies (Git for self-updating and su-exec for non-root privilege drop)
 RUN apk update && \
     apk upgrade --no-cache && \
-    apk add --no-cache git && \
+    apk add --no-cache git su-exec && \
     (apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/main 'nghttp2-libs>=1.70.0-r0' || true)
 
 # Copy requirements, upgrade pip, and install dependencies
@@ -30,11 +30,13 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 # Copy the rest of the application code
 COPY . /app
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Run as non-root user (UID 1000) and ensure writable runtime directories exist
+# Create unprivileged user (UID 1000), prepare directories, and make entrypoint executable
 RUN adduser -D -u 1000 polypress && \
     mkdir -p /app/data /app/backups /app/certs /app/branding && \
-    chown -R polypress:polypress /app
+    chown -R polypress:polypress /app && \
+    chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Expose port 8000
 EXPOSE 8000
@@ -42,7 +44,8 @@ EXPOSE 8000
 # Define persistent storage locations
 VOLUME ["/app/data", "/app/backups", "/app/certs", "/app/branding"]
 
-USER polypress
+# Migrate legacy root-owned volume permissions on startup before dropping to polypress (UID 1000)
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 # Start Uvicorn when the container starts (respects FORWARDED_ALLOW_IPS env var safely)
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--proxy-headers"]
