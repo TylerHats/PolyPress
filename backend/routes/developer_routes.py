@@ -1,11 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Header, Request, BackgroundTasks
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 import hashlib
 import secrets
 from datetime import datetime
-from database import get_db, User, ApiKey, WebhookSubscription, Tenant, Subscriber, SubscriberList, Campaign
+from database import get_db, User, ApiKey, WebhookSubscription, WebhookDelivery, Tenant, Subscriber, SubscriberList, Campaign, utcnow
 import auth
-from webhook_dispatcher import trigger_webhook
+from webhook_dispatcher import (
+    trigger_webhook,
+    normalize_webhook_event,
+    invalidate_webhook_subscription_cache,
+    wake_webhook_worker,
+)
+from suppression_service import add_suppression, get_suppressed_email_map, is_suppressed, normalize_email
 
 router = APIRouter(prefix="/api/developer", tags=["developer"])
 
@@ -22,7 +29,7 @@ def get_tenant_by_api_key(db: Session, x_polypress_key: str) -> Tenant:
         raise HTTPException(status_code=401, detail="Invalid API Key")
         
     # Update last used
-    api_key_record.last_used_at = datetime.utcnow()
+    api_key_record.last_used_at = utcnow()
     db.commit()
     
     tenant = db.query(Tenant).filter(Tenant.id == api_key_record.tenant_id).first()
@@ -144,6 +151,7 @@ def create_webhook(payload: dict, db: Session = Depends(get_db), current_user: U
     db.add(sub)
     db.commit()
     db.refresh(sub)
+    invalidate_webhook_subscription_cache(current_user.tenant_id)
     return _serialize_webhook_safe(sub, include_secret=True)
 
 @router.put("/webhooks/{hook_id}")
@@ -166,6 +174,7 @@ def update_webhook(hook_id: int, payload: dict, db: Session = Depends(get_db), c
     
     db.commit()
     db.refresh(sub)
+    invalidate_webhook_subscription_cache()
     return _serialize_webhook_safe(sub, include_secret=False)
 
 @router.delete("/webhooks/{hook_id}")
@@ -176,10 +185,73 @@ def delete_webhook(hook_id: int, db: Session = Depends(get_db), current_user: Us
     sub = db.query(WebhookSubscription).filter(WebhookSubscription.id == hook_id, WebhookSubscription.tenant_id == current_user.tenant_id).first()
     if not sub:
         raise HTTPException(status_code=404, detail="Webhook subscription not found")
-        
+
+    db.query(WebhookDelivery).filter(WebhookDelivery.subscription_id == sub.id).delete(synchronize_session=False)
     db.delete(sub)
     db.commit()
+    invalidate_webhook_subscription_cache()
     return {"detail": "Webhook subscription deleted"}
+
+
+@router.get("/webhooks/deliveries")
+def list_webhook_deliveries(
+    status: str = "",
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=400, detail="User is not associated with a tenant")
+
+    capped_limit = max(1, min(int(limit or 50), 200))
+    query = db.query(WebhookDelivery).filter(WebhookDelivery.tenant_id == current_user.tenant_id)
+    if status:
+        query = query.filter(WebhookDelivery.status == status.strip().lower())
+    rows = query.order_by(WebhookDelivery.created_at.desc(), WebhookDelivery.id.desc()).limit(capped_limit).all()
+
+    return [
+        {
+            "id": d.id,
+            "delivery_id": d.delivery_id,
+            "subscription_id": d.subscription_id,
+            "event_type": d.event_type,
+            "target_url": d.target_url,
+            "status": d.status,
+            "attempts": d.attempts,
+            "max_attempts": d.max_attempts,
+            "next_attempt_at": d.next_attempt_at.isoformat() if d.next_attempt_at else None,
+            "last_status_code": d.last_status_code,
+            "last_error": d.last_error,
+            "delivered_at": d.delivered_at.isoformat() if d.delivered_at else None,
+            "created_at": d.created_at.isoformat() if d.created_at else None,
+        }
+        for d in rows
+    ]
+
+
+@router.post("/webhooks/deliveries/{delivery_id}/retry")
+def retry_webhook_delivery(
+    delivery_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=400, detail="User is not associated with a tenant")
+
+    row = db.query(WebhookDelivery).filter(
+        WebhookDelivery.delivery_id == delivery_id,
+        WebhookDelivery.tenant_id == current_user.tenant_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Webhook delivery record not found")
+
+    row.status = "pending"
+    row.attempts = 0
+    row.next_attempt_at = utcnow()
+    row.last_error = None
+    db.commit()
+    wake_webhook_worker()
+    return {"detail": "Webhook delivery queued for immediate retry.", "delivery_id": row.delivery_id}
 
 # PUBLIC DEVELOPER V1 REST API
 
@@ -201,17 +273,33 @@ def developer_add_subscriber(payload: dict, request: Request, background_tasks: 
     if not sub_list:
         raise HTTPException(status_code=404, detail="Mailing list not found")
         
-    # Check if subscriber exists
+    # Check if subscriber exists (case-insensitive)
+    norm_email = normalize_email(email)
     existing = db.query(Subscriber).filter(
         Subscriber.list_id == list_id,
-        Subscriber.email == email,
+        func.lower(Subscriber.email) == norm_email,
         Subscriber.tenant_id == tenant.id
     ).first()
     
-    # Save opt-in setup status
+    # Save opt-in setup status (respecting global suppression protection)
+    suppressed_map = get_suppressed_email_map(db, tenant.id)
+    suppression_reason = suppressed_map.get(norm_email)
     is_double_optin = tenant.double_opt_in
-    status_state = "pending" if is_double_optin else "active"
-    token = secrets.token_hex(32) if is_double_optin else None
+    if suppression_reason == "complaint":
+        status_state = "spam"
+        is_double_optin = False
+        token = None
+    elif suppression_reason == "hard_bounce":
+        status_state = "bounced"
+        is_double_optin = False
+        token = None
+    elif suppression_reason == "unsubscribe":
+        status_state = "unsubscribed"
+        is_double_optin = False
+        token = None
+    else:
+        status_state = "pending" if is_double_optin else "active"
+        token = secrets.token_hex(32) if is_double_optin else None
     
     if existing:
         from sqlalchemy.orm.attributes import flag_modified
@@ -285,7 +373,11 @@ def developer_add_subscriber(payload: dict, request: Request, background_tasks: 
     return {
         "id": sub.id,
         "status": sub.status,
-        "detail": "Subscriber added successfully via Developer API. Verification sent if required."
+        "detail": (
+            f"Subscriber retained suppressed status ({suppression_reason}) via tenant global suppression list."
+            if suppression_reason in ("complaint", "hard_bounce")
+            else "Subscriber added successfully via Developer API. Verification sent if required."
+        ),
     }
 
 @router.post("/v1/send")
@@ -304,6 +396,9 @@ def developer_direct_send(
     
     if not to_email or not subject or not body_html:
         raise HTTPException(status_code=400, detail="to_email, subject, and body_html are required fields")
+
+    if is_suppressed(db, tenant.id, to_email):
+        raise HTTPException(status_code=400, detail="Recipient address is on the tenant global suppression list")
         
     # Resolve or create special tracking list
     list_name = "API Direct Sends"
@@ -318,8 +413,11 @@ def developer_direct_send(
         db.commit()
         db.refresh(sub_list)
         
-    # Resolve or create subscriber
-    subscriber = db.query(Subscriber).filter(Subscriber.email == to_email, Subscriber.tenant_id == tenant.id).first()
+    # Resolve or create subscriber (case-insensitive)
+    subscriber = db.query(Subscriber).filter(
+        func.lower(Subscriber.email) == normalize_email(to_email),
+        Subscriber.tenant_id == tenant.id
+    ).first()
     if not subscriber:
         subscriber = Subscriber(
             tenant_id=tenant.id,
@@ -346,7 +444,7 @@ def developer_direct_send(
         status="sent",
         total_recipients=1,
         sent_count=1,
-        sent_at=datetime.utcnow()
+        sent_at=utcnow()
     )
     db.add(campaign)
     db.commit()
@@ -384,7 +482,7 @@ def developer_direct_send(
                 self.subject = subj
                 self.body_html = html
         item = MockItem(to_email, subject, final_html, campaign.id, subscriber.id)
-        success, is_transient, code, msg = send_direct_mta(item, tenant)
+        success, is_transient, code, msg, _is_bounce = send_direct_mta(item, tenant)
         if not success:
             error_msg = f"Direct send failed: {msg}"
             
@@ -399,7 +497,7 @@ def developer_direct_send(
                     self.subject = subj
                     self.body_html = html
             item = MockItem(to_email, subject, final_html, campaign.id, subscriber.id)
-            success, is_transient, code, msg = send_external_smtp(item, tenant)
+            success, is_transient, code, msg, _is_bounce = send_external_smtp(item, tenant)
             if not success:
                 error_msg = f"SMTP fallback failed: {msg}"
         else:

@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Form, Request, BackgroundTasks
 from fastapi.responses import HTMLResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 import html as html_lib
@@ -10,7 +11,8 @@ from database import get_db, SubscriberList, Subscriber, Campaign, Tenant, Globa
 import auth
 import json
 import secrets
-from security_utils import embed_rate_limiter
+from security_utils import embed_rate_limiter, sanitize_custom_page_html, CUSTOM_PAGE_CSP_HEADER, safe_http_request
+from suppression_service import add_suppression, remove_suppression, get_suppressed_email_map, normalize_email
 
 router = APIRouter(prefix="/api/embed", tags=["embed"])
 
@@ -495,6 +497,17 @@ async def post_embed_subscribe(
                 if form_val is not None:
                     custom_data[key] = form_val
                 
+    # Global suppression check: never reactivate hard-bounced or complained addresses via public form
+    suppressed_map = get_suppressed_email_map(db, sub_list.tenant_id)
+    suppression_reason = suppressed_map.get(normalize_email(email))
+    if suppression_reason in ("hard_bounce", "complaint"):
+        style_block = get_html_style(
+            theme=theme, accent=accent, bg=bg, text_color=text_color,
+            card=card, compact=compact, align=align,
+        )
+        msg_html = f"""<!DOCTYPE html><html><head><title>Subscription Blocked</title>{style_block}</head><body><div class="card" style="text-align:center;"><h2>Unable to Subscribe</h2><p style="font-size:14px;color:#94a3b8;line-height:1.5;">This email address cannot be subscribed because it is suppressed due to a previous {html_lib.escape(suppression_reason.replace('_', ' '))}.</p></div>{get_autoresize_script()}</body></html>"""
+        return HTMLResponse(content=msg_html, status_code=200)
+
     # Double Opt-In settings check
     is_double_optin = tenant.double_opt_in if tenant else False
     status_state = "pending" if is_double_optin else "active"
@@ -661,6 +674,7 @@ def confirm_optin(token: str, request: Request, db: Session = Depends(get_db)):
         
     subscriber.status = "active"
     subscriber.double_opt_in_token = None
+    remove_suppression(db, subscriber.tenant_id, subscriber.email, only_reasons={"unsubscribe"})
     db.commit()
 
     from location_helper import log_subscriber_activity
@@ -690,7 +704,14 @@ def confirm_optin(token: str, request: Request, db: Session = Depends(get_db)):
         custom_html = custom_html.replace("{email}", html_lib.escape(subscriber.email or ""))
         custom_html = custom_html.replace("{name}", html_lib.escape(subscriber.name or ""))
         custom_html = custom_html.replace("{tenant_name}", html_lib.escape(tenant.name or ""))
-        return HTMLResponse(content=custom_html)
+        safe_custom_html = sanitize_custom_page_html(custom_html)
+        return HTMLResponse(
+            content=safe_custom_html,
+            headers={
+                "Content-Security-Policy": CUSTOM_PAGE_CSP_HEADER,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     html = f"""
     <!DOCTYPE html>
@@ -768,7 +789,7 @@ def get_unsubscribe_confirm(
     subscriber = db.query(Subscriber).filter(Subscriber.id == subscriber_id).first()
     campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
     
-    if not subscriber or not campaign or (subscriber.tenant_id and campaign.tenant_id and subscriber.tenant_id != campaign.tenant_id):
+    if not subscriber or not campaign or subscriber.tenant_id is None or campaign.tenant_id is None or subscriber.tenant_id != campaign.tenant_id:
         html = f"""
         <!DOCTYPE html>
         <html>
@@ -910,7 +931,7 @@ async def post_unsubscribe(
     subscriber = db.query(Subscriber).filter(Subscriber.id == subscriber_id).first()
     campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
     
-    if not subscriber or not campaign or (subscriber.tenant_id and campaign.tenant_id and subscriber.tenant_id != campaign.tenant_id):
+    if not subscriber or not campaign or subscriber.tenant_id is None or campaign.tenant_id is None or subscriber.tenant_id != campaign.tenant_id:
         html = f"""
         <!DOCTYPE html>
         <html>
@@ -977,6 +998,15 @@ async def post_unsubscribe(
                     "list_id": s.list_id,
                     "campaign_id": campaign_id
                 })
+        add_suppression(
+            db,
+            subscriber.tenant_id,
+            subscriber.email,
+            reason="unsubscribe",
+            source="Unsubscribe Link",
+            details=f"Campaign {campaign_id}",
+            sync_subscribers=False,
+        )
         db.commit()
         
         if tenant and tenant.unsubscribed_html:
@@ -984,7 +1014,14 @@ async def post_unsubscribe(
             custom_html = custom_html.replace("{email}", html_lib.escape(subscriber.email or ""))
             custom_html = custom_html.replace("{name}", html_lib.escape(subscriber.name or ""))
             custom_html = custom_html.replace("{tenant_name}", html_lib.escape(tenant.name or ""))
-            return HTMLResponse(content=custom_html)
+            safe_custom_html = sanitize_custom_page_html(custom_html)
+            return HTMLResponse(
+                content=safe_custom_html,
+                headers={
+                    "Content-Security-Policy": CUSTOM_PAGE_CSP_HEADER,
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
             
         success_title = "✓ Unsubscribed"
         success_desc = "You have been successfully unsubscribed from all mailing lists."
@@ -1024,6 +1061,7 @@ async def post_unsubscribe(
                     db.commit()
                 elif sub_entry.status != "active":
                     sub_entry.status = "active"
+                    remove_suppression(db, tenant_id, subscriber.email, only_reasons={"unsubscribe"})
                     db.commit()
                     
                     from location_helper import log_subscriber_activity
@@ -1082,11 +1120,19 @@ async def post_unsubscribe(
     """
     return HTMLResponse(content=html)
 
+def _first_ses_scalar(val):
+    if isinstance(val, list):
+        return val[0] if val else None
+    return val
+
+
 def extract_ses_metadata(msg_data: dict):
     campaign_id = None
     subscriber_id = None
     mail_obj = msg_data.get("mail", {})
-    
+    if not isinstance(mail_obj, dict):
+        return None, None
+
     # 1. Search headers
     headers = mail_obj.get("headers", [])
     if isinstance(headers, list):
@@ -1094,33 +1140,40 @@ def extract_ses_metadata(msg_data: dict):
             if not isinstance(h, dict):
                 continue
             name = str(h.get("name", "")).lower()
-            value = h.get("value")
+            value = _first_ses_scalar(h.get("value"))
             if name == "x-polypress-subscriber":
                 subscriber_id = value
             elif name == "x-polypress-campaign":
                 campaign_id = value
-                
-    # 2. Search tags
+
+    # 2. Search tags (SES delivers tags as {"key": ["val1"]} or [{"name": ..., "value": ...}])
     tags = mail_obj.get("tags", {})
     if isinstance(tags, dict):
-        if "X-PolyPress-Subscriber" in tags:
-            subscriber_id = tags["X-PolyPress-Subscriber"]
-        if "X-PolyPress-Campaign" in tags:
-            campaign_id = tags["X-PolyPress-Campaign"]
+        for k, v in tags.items():
+            kl = str(k).lower()
+            if kl == "x-polypress-subscriber":
+                subscriber_id = _first_ses_scalar(v)
+            elif kl == "x-polypress-campaign":
+                campaign_id = _first_ses_scalar(v)
     elif isinstance(tags, list):
         for t in tags:
             if not isinstance(t, dict):
                 continue
             name = str(t.get("name", "")).lower()
-            value = t.get("value")
+            value = _first_ses_scalar(t.get("value"))
             if name == "x-polypress-subscriber":
                 subscriber_id = value
             elif name == "x-polypress-campaign":
                 campaign_id = value
-                
+
     return campaign_id, subscriber_id
 
+
 def process_webhook_event(db: Session, tenant: Tenant, email: str, event_type: str, reason: str, campaign_id=None, subscriber_id=None):
+    new_status = "spam" if event_type == "spam" else "bounced"
+    suppression_reason = "complaint" if event_type == "spam" else "hard_bounce"
+    webhook_event = "subscriber.complaint" if event_type == "spam" else "subscriber.bounce"
+
     subscriber = None
     if subscriber_id:
         try:
@@ -1130,56 +1183,78 @@ def process_webhook_event(db: Session, tenant: Tenant, email: str, event_type: s
             ).first()
         except (ValueError, TypeError):
             pass
-            
+
     if not subscriber and email:
-        subscriber = db.query(Subscriber).filter(
-            Subscriber.email == email,
-            Subscriber.tenant_id == tenant.id
-        ).first()
-        
-    if subscriber:
-        new_status = "spam" if event_type == "spam" else "bounced"
-        if subscriber.status != new_status:
-            subscriber.status = new_status
-            if event_type == "spam":
-                subscriber.complaint_reason = reason
-            else:
-                subscriber.bounce_reason = reason
-            subscriber.bounce_source_email = f"Webhook ({tenant.bounce_provider})"
-            
-            # Increment campaign statistics if resolved
-            resolved_campaign_id = None
-            if campaign_id:
-                try:
-                    resolved_campaign_id = int(campaign_id)
-                except (ValueError, TypeError):
-                    pass
-            if resolved_campaign_id:
-                from sqlalchemy import func
-                db.query(Campaign).filter(
-                    Campaign.id == resolved_campaign_id,
-                    Campaign.tenant_id == tenant.id
-                ).update(
-                    {Campaign.bounce_count: func.coalesce(Campaign.bounce_count, 0) + 1},
-                    synchronize_session=False,
-                )
-                    
-            db.commit()
-            
-            # Trigger outbound webhook
-            try:
-                from webhook_dispatcher import trigger_webhook
-                trigger_webhook(tenant.id, f"subscriber.{new_status}", {
-                    "id": subscriber.id,
-                    "email": subscriber.email,
-                    "name": subscriber.name,
-                    "status": subscriber.status,
-                    "reason": reason,
-                    "source": f"Webhook ({tenant.bounce_provider})",
-                    "campaign_id": resolved_campaign_id
-                })
-            except Exception as e:
-                print(f"Error triggering outbound webhook for {subscriber.email}: {e}")
+        norm_em = normalize_email(email)
+        if norm_em:
+            subscriber = db.query(Subscriber).filter(
+                func.lower(Subscriber.email) == norm_em,
+                Subscriber.tenant_id == tenant.id
+            ).first()
+
+    target_email = (subscriber.email if subscriber else None) or email
+    if not target_email:
+        return
+
+    resolved_campaign_id = None
+    if campaign_id:
+        try:
+            resolved_campaign_id = int(campaign_id)
+        except (ValueError, TypeError):
+            pass
+
+    if subscriber and subscriber.status != new_status:
+        subscriber.status = new_status
+        if event_type == "spam":
+            subscriber.complaint_reason = reason
+        else:
+            subscriber.bounce_reason = reason
+        subscriber.bounce_source_email = f"Webhook ({tenant.bounce_provider})"
+
+        if resolved_campaign_id:
+            db.query(Campaign).filter(
+                Campaign.id == resolved_campaign_id,
+                Campaign.tenant_id == tenant.id
+            ).update(
+                {Campaign.bounce_count: func.coalesce(Campaign.bounce_count, 0) + 1},
+                synchronize_session=False,
+            )
+
+        add_suppression(
+            db,
+            tenant.id,
+            target_email,
+            reason=suppression_reason,
+            source=f"Webhook ({tenant.bounce_provider})",
+            details=reason,
+            sync_subscribers=True,
+        )
+        db.commit()
+
+        try:
+            from webhook_dispatcher import trigger_webhook
+            trigger_webhook(tenant.id, webhook_event, {
+                "id": subscriber.id,
+                "email": subscriber.email,
+                "name": subscriber.name,
+                "status": subscriber.status,
+                "reason": reason,
+                "source": f"Webhook ({tenant.bounce_provider})",
+                "campaign_id": resolved_campaign_id
+            })
+        except Exception as e:
+            print(f"Error triggering outbound webhook for {subscriber.email}: {e}")
+    else:
+        add_suppression(
+            db,
+            tenant.id,
+            target_email,
+            reason=suppression_reason,
+            source=f"Webhook ({tenant.bounce_provider})",
+            details=reason,
+            sync_subscribers=True,
+        )
+        db.commit()
 
 @router.post("/bounces/webhook/{provider}/{tenant_id}")
 async def incoming_bounce_webhook(
@@ -1220,8 +1295,8 @@ async def incoming_bounce_webhook(
                         or sns_host.endswith(".amazonaws.com.cn")
                     ):
                         raise HTTPException(status_code=400, detail="Invalid SNS subscription confirmation URL domain")
-                    # AWS SNS requires confirmation by fetching the URL without following untrusted redirects
-                    res = requests.get(subscribe_url, timeout=10, allow_redirects=False)
+                    # AWS SNS requires confirmation via SSRF-safe GET without untrusted redirects
+                    res = safe_http_request(requests.get, subscribe_url, timeout=10.0, allow_redirects=False, stream=False)
                     if res.status_code >= 400:
                         raise HTTPException(status_code=400, detail=f"SNS confirmation returned status {res.status_code}")
                     return {"success": True, "detail": "Subscription confirmed successfully."}
@@ -1243,6 +1318,9 @@ async def incoming_bounce_webhook(
         event_type = msg_data.get("eventType") or msg_data.get("notificationType")
         if event_type == "Bounce":
             bounce_obj = msg_data.get("bounce", {})
+            bounce_type = str(bounce_obj.get("bounceType") or "").strip().lower()
+            if bounce_type == "transient":
+                return {"success": True, "detail": "Ignored transient SES bounce"}
             recipients = bounce_obj.get("bouncedRecipients") or []
             for rec in recipients:
                 if not isinstance(rec, dict):
@@ -1282,6 +1360,10 @@ async def incoming_bounce_webhook(
                     campaign_id = unique_args.get("X-PolyPress-Campaign") or unique_args.get("campaign_id") or unique_args.get("x-polypress-campaign")
                     
             if event_type == "bounce":
+                sg_type = str(event.get("type") or "").strip().lower()
+                sg_status = str(event.get("status") or "").strip()
+                if sg_type in ("blocked", "deferred") or sg_status.startswith("4."):
+                    continue
                 reason = event.get("reason") or event.get("status") or "SendGrid Bounce"
                 process_webhook_event(db, tenant, email, "bounce", reason, campaign_id, subscriber_id)
             elif event_type == "spamreport":

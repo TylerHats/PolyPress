@@ -472,9 +472,12 @@
                             <i data-lucide="database" style="color: var(--color-primary);"></i>
                             System Database Backups & Recovery
                         </h2>
-                        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 20px;">
+                        <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px;">
                             Generate highly portable system snapshots including SQLite subscriber lists, campaign databases, and branding assets. Upload backups to restore complete site state.
                         </p>
+                        <div style="background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.2); border-radius: 6px; padding: 10px 12px; font-size: 12px; color: var(--text-secondary); margin-bottom: 18px;">
+                            <strong style="color: var(--color-primary);">Secrets Encrypted at Rest:</strong> SMTP/IMAP passwords, DKIM private keys, OIDC secrets, webhook secrets, and TOTP secrets are encrypted in SQLite and backup ZIPs using <code>POLYPRESS_MASTER_KEY</code> (or <code>.polypress_master.key</code>). Back up your master key separately to restore onto a new host.
+                        </div>
                         
                         <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 30px; border-top: 1px solid var(--border-glass); padding-top: 20px;">
                             <!-- Backups Table -->
@@ -510,7 +513,7 @@
                                                     <td x-text="new Date(b.created_at).toLocaleString()"></td>
                                                     <td>
                                                         <div style="display: flex; gap: 6px;">
-                                                            <a :href="'/api/admin/backups/download/' + b.filename + '?token=' + encodeURIComponent(token)" class="btn btn-secondary btn-sm" style="padding: 2px 6px; font-size: 10px; display: inline-flex; align-items: center; gap: 2px;" download>
+                                                            <a :href="'/api/admin/backups/download/' + encodeURIComponent(b.filename)" class="btn btn-secondary btn-sm" style="padding: 2px 6px; font-size: 10px; display: inline-flex; align-items: center; gap: 2px;" download>
                                                                 <i data-lucide="download" style="width: 10px; height: 10px;"></i> Get
                                                             </a>
                                                             <button @click="restoreBackup(b.filename)" class="btn btn-secondary btn-sm" style="padding: 2px 6px; font-size: 10px; display: inline-flex; align-items: center; gap: 2px; background: rgba(245, 158, 11, 0.1); border-color: var(--color-warning); color: var(--color-warning);">
@@ -725,4 +728,3 @@
                         </div>
                     </div>
                 </div>
-            </div>

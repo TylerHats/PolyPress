@@ -109,7 +109,6 @@
                             </table>
                         </div>
                     </div>
-                </div>
 
                 <!-- EMAIL VISUAL EDITOR VIEW -->
                 <div x-show="activeTab === 'editor'">
@@ -134,6 +133,9 @@
                             </button>
                             <button x-show="!isEditingOptIn && !isEditingFooter" @click="openPreviewModal()" class="btn btn-secondary" style="display: flex; align-items: center; gap: 6px; height: 38px;">
                                 <i data-lucide="eye" style="width: 16px; height: 16px;"></i> Live Preview
+                            </button>
+                            <button x-show="!isEditingOptIn && !isEditingFooter" @click="openLintModal()" class="btn btn-secondary" style="display: flex; align-items: center; gap: 6px; height: 38px;">
+                                <i data-lucide="shield-check" style="width: 16px; height: 16px;"></i> Pre-Flight Check
                             </button>
                             <button x-show="!isEditingOptIn && !isEditingFooter" @click="openSendTestModal()" class="btn btn-secondary" style="display: flex; align-items: center; gap: 6px; height: 38px;">
                                 <i data-lucide="mail" style="width: 16px; height: 16px;"></i> Send Test
@@ -275,25 +277,25 @@
                                         <!-- Block Renderings -->
                                         <div style="pointer-events: none;">
                                             <template x-if="b.type === 'heading'">
-                                                <h1 :style="'margin:0; text-align:' + b.align + '; font-size:' + b.size + '; color:' + b.color + '; padding:' + b.padding" x-html="b.text"></h1>
+                                                <h1 :style="'margin:0; text-align:' + sanitizeCssValue(b.align, 'center') + '; font-size:' + sanitizeCssValue(b.size, '28px') + '; color:' + sanitizeCssValue(b.color, '#111827') + '; padding:' + sanitizeCssValue(b.padding, '10px 0')" x-html="sanitizeBlockHtml(b.text)"></h1>
                                             </template>
                                             <template x-if="b.type === 'paragraph'">
-                                                <p :style="'margin:0; text-align:' + b.align + '; font-size:' + b.size + '; color:' + b.color + '; padding:' + b.padding + '; white-space: pre-line;'" x-html="(b.text || '').replace(/\n/g, '<br>')"></p>
+                                                <p :style="'margin:0; text-align:' + sanitizeCssValue(b.align, 'left') + '; font-size:' + sanitizeCssValue(b.size, '16px') + '; color:' + sanitizeCssValue(b.color, '#374151') + '; padding:' + sanitizeCssValue(b.padding, '10px 0') + '; white-space: pre-line;'" x-html="sanitizeBlockHtml(b.text, true)"></p>
                                             </template>
                                             <template x-if="b.type === 'button'">
-                                                <div :style="'text-align:' + b.align + '; padding: 12px 0;'">
-                                                    <span :style="'display:inline-block; padding:' + b.padding + '; background-color:' + b.bg_color + '; color:' + b.text_color + '; font-weight:bold; border-radius:' + b.border_radius + '; text-decoration:none; font-size:14px;'" x-text="b.text"></span>
+                                                <div :style="'text-align:' + sanitizeCssValue(b.align, 'center') + '; padding: 12px 0;'">
+                                                    <span :style="'display:inline-block; padding:' + sanitizeCssValue(b.padding, '12px 24px') + '; background-color:' + sanitizeCssValue(b.bg_color, '#4f46e5') + '; color:' + sanitizeCssValue(b.text_color, '#ffffff') + '; font-weight:bold; border-radius:' + sanitizeCssValue(b.border_radius, '6px') + '; text-decoration:none; font-size:14px;'" x-text="b.text"></span>
                                                 </div>
                                             </template>
                                             <template x-if="b.type === 'image'">
                                                 <div style="text-align: center; width: 100%;">
                                                     <template x-if="b.link_url && b.link_url.trim()">
-                                                        <a :href="b.link_url" target="_blank" style="display: inline-block; text-decoration: none; max-width: 100%;">
-                                                            <img :src="b.url" :alt="b.alt" :style="'max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius:' + (b.border_radius || '0px')">
+                                                        <a :href="sanitizeUrl(b.link_url, false)" target="_blank" style="display: inline-block; text-decoration: none; max-width: 100%;">
+                                                            <img :src="sanitizeUrl(b.url, true)" :alt="b.alt" :style="'max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius:' + sanitizeCssValue(b.border_radius, '0px')">
                                                         </a>
                                                     </template>
                                                     <template x-if="!b.link_url || !b.link_url.trim()">
-                                                        <img :src="b.url" :alt="b.alt" :style="'max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius:' + (b.border_radius || '0px')">
+                                                        <img :src="sanitizeUrl(b.url, true)" :alt="b.alt" :style="'max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius:' + sanitizeCssValue(b.border_radius, '0px')">
                                                     </template>
                                                 </div>
                                             </template>
@@ -301,63 +303,63 @@
                                                 <div style="display: flex; width: 100%; justify-content: space-between; align-items: stretch;">
                                                     <div :style="(b.layout === '70-30' ? 'flex:0 0 68%; width:68%;' : (b.layout === '30-70' ? 'flex:0 0 28%; width:28%;' : 'flex:0 0 48%; width:48%;')) + '; align-self: ' + (b.left.valign === 'middle' ? 'center' : (b.left.valign === 'bottom' ? 'flex-end' : 'flex-start'))" style="border: 1px dashed rgba(255,255,255,0.05); padding: 5px; border-radius: 4px; box-sizing: border-box;">
                                                         <template x-if="b.left.type === 'paragraph'">
-                                                            <div :style="'text-align:' + b.left.align + '; color:' + (b.left.color || '#334155') + '; font-size:' + (b.left.size || '15px')" x-html="(b.left.text || '').replace(/\n/g, '<br>')"></div>
+                                                            <div :style="'text-align:' + sanitizeCssValue(b.left.align, 'left') + '; color:' + sanitizeCssValue(b.left.color, '#334155') + '; font-size:' + sanitizeCssValue(b.left.size, '15px')" x-html="sanitizeBlockHtml(b.left.text, true)"></div>
                                                         </template>
                                                         <template x-if="b.left.type === 'heading'">
-                                                            <h3 :style="'text-align:' + b.left.align + '; color:' + (b.left.color || '#1e293b') + '; font-size:' + (b.left.size || '22px') + '; margin: 0 0 10px 0;'" x-html="b.left.text"></h3>
+                                                            <h3 :style="'text-align:' + sanitizeCssValue(b.left.align, 'center') + '; color:' + sanitizeCssValue(b.left.color, '#1e293b') + '; font-size:' + sanitizeCssValue(b.left.size, '22px') + '; margin: 0 0 10px 0;'" x-html="sanitizeBlockHtml(b.left.text)"></h3>
                                                         </template>
                                                         <template x-if="b.left.type === 'image'">
                                                             <div>
                                                                 <template x-if="b.left.link_url && b.left.link_url.trim()">
-                                                                    <a :href="b.left.link_url" target="_blank" style="display: inline-block; text-decoration: none; width: 100%;">
-                                                                        <img :src="b.left.url || 'https://picsum.photos/300/150'" :alt="b.left.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + (b.left.border_radius || '4px') + '; margin: 0 auto;'">
+                                                                    <a :href="sanitizeUrl(b.left.link_url, false)" target="_blank" style="display: inline-block; text-decoration: none; width: 100%;">
+                                                                        <img :src="sanitizeUrl(b.left.url || 'https://picsum.photos/300/150', true)" :alt="b.left.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + sanitizeCssValue(b.left.border_radius, '4px') + '; margin: 0 auto;'">
                                                                     </a>
                                                                 </template>
                                                                 <template x-if="!b.left.link_url || !b.left.link_url.trim()">
-                                                                    <img :src="b.left.url || 'https://picsum.photos/300/150'" :alt="b.left.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + (b.left.border_radius || '4px') + '; margin: 0 auto;'">
+                                                                    <img :src="sanitizeUrl(b.left.url || 'https://picsum.photos/300/150', true)" :alt="b.left.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + sanitizeCssValue(b.left.border_radius, '4px') + '; margin: 0 auto;'">
                                                                 </template>
                                                             </div>
                                                         </template>
                                                         <template x-if="b.left.type === 'button'">
-                                                            <div :style="'text-align:' + b.left.align">
-                                                                <span class="btn btn-sm" :style="'background-color:' + (b.left.bg_color || '#6366f1') + '; color:' + (b.left.text_color || '#ffffff')" x-text="b.left.text"></span>
+                                                            <div :style="'text-align:' + sanitizeCssValue(b.left.align, 'center')">
+                                                                <span class="btn btn-sm" :style="'background-color:' + sanitizeCssValue(b.left.bg_color, '#6366f1') + '; color:' + sanitizeCssValue(b.left.text_color, '#ffffff')" x-text="b.left.text"></span>
                                                             </div>
                                                         </template>
                                                     </div>
                                                     <div :style="(b.layout === '70-30' ? 'flex:0 0 28%; width:28%;' : (b.layout === '30-70' ? 'flex:0 0 68%; width:68%;' : 'flex:0 0 48%; width:48%;')) + '; align-self: ' + (b.right.valign === 'middle' ? 'center' : (b.right.valign === 'bottom' ? 'flex-end' : 'flex-start'))" style="border: 1px dashed rgba(255,255,255,0.05); padding: 5px; border-radius: 4px; box-sizing: border-box;">
                                                         <template x-if="b.right.type === 'paragraph'">
-                                                            <div :style="'text-align:' + b.right.align + '; color:' + (b.right.color || '#334155') + '; font-size:' + (b.right.size || '15px')" x-html="(b.right.text || '').replace(/\n/g, '<br>')"></div>
+                                                            <div :style="'text-align:' + sanitizeCssValue(b.right.align, 'left') + '; color:' + sanitizeCssValue(b.right.color, '#334155') + '; font-size:' + sanitizeCssValue(b.right.size, '15px')" x-html="sanitizeBlockHtml(b.right.text, true)"></div>
                                                         </template>
                                                         <template x-if="b.right.type === 'heading'">
-                                                            <h3 :style="'text-align:' + b.right.align + '; color:' + (b.right.color || '#1e293b') + '; font-size:' + (b.right.size || '22px') + '; margin: 0 0 10px 0;'" x-html="b.right.text"></h3>
+                                                            <h3 :style="'text-align:' + sanitizeCssValue(b.right.align, 'center') + '; color:' + sanitizeCssValue(b.right.color, '#1e293b') + '; font-size:' + sanitizeCssValue(b.right.size, '22px') + '; margin: 0 0 10px 0;'" x-html="sanitizeBlockHtml(b.right.text)"></h3>
                                                         </template>
                                                         <template x-if="b.right.type === 'image'">
                                                             <div>
                                                                 <template x-if="b.right.link_url && b.right.link_url.trim()">
-                                                                    <a :href="b.right.link_url" target="_blank" style="display: inline-block; text-decoration: none; width: 100%;">
-                                                                        <img :src="b.right.url || 'https://picsum.photos/300/150'" :alt="b.right.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + (b.right.border_radius || '4px') + '; margin: 0 auto;'">
+                                                                    <a :href="sanitizeUrl(b.right.link_url, false)" target="_blank" style="display: inline-block; text-decoration: none; width: 100%;">
+                                                                        <img :src="sanitizeUrl(b.right.url || 'https://picsum.photos/300/150', true)" :alt="b.right.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + sanitizeCssValue(b.right.border_radius, '4px') + '; margin: 0 auto;'">
                                                                     </a>
                                                                 </template>
                                                                 <template x-if="!b.right.link_url || !b.right.link_url.trim()">
-                                                                    <img :src="b.right.url || 'https://picsum.photos/300/150'" :alt="b.right.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + (b.right.border_radius || '4px') + '; margin: 0 auto;'">
+                                                                    <img :src="sanitizeUrl(b.right.url || 'https://picsum.photos/300/150', true)" :alt="b.right.alt || ''" :style="'max-width: 100%; height: auto; display: block; border-radius: ' + sanitizeCssValue(b.right.border_radius, '4px') + '; margin: 0 auto;'">
                                                                 </template>
                                                             </div>
                                                         </template>
                                                         <template x-if="b.right.type === 'button'">
-                                                            <div :style="'text-align:' + b.right.align">
-                                                                <span class="btn btn-sm" :style="'background-color:' + (b.right.bg_color || '#6366f1') + '; color:' + (b.right.text_color || '#ffffff')" x-text="b.right.text"></span>
+                                                            <div :style="'text-align:' + sanitizeCssValue(b.right.align, 'center')">
+                                                                <span class="btn btn-sm" :style="'background-color:' + sanitizeCssValue(b.right.bg_color, '#6366f1') + '; color:' + sanitizeCssValue(b.right.text_color, '#ffffff')" x-text="b.right.text"></span>
                                                             </div>
                                                         </template>
                                                     </div>
                                                 </div>
                                             </template>
                                             <template x-if="b.type === 'divider'">
-                                                <div :style="'padding:' + b.padding">
-                                                    <hr :style="'border:none; border-top:' + b.height + ' solid ' + b.color">
+                                                <div :style="'padding:' + sanitizeCssValue(b.padding, '20px 0')">
+                                                    <hr :style="'border:none; border-top:' + sanitizeCssValue(b.height, '1px') + ' solid ' + sanitizeCssValue(b.color, '#e5e7eb')">
                                                 </div>
                                             </template>
                                             <template x-if="b.type === 'spacer'">
-                                                <div :style="'height:' + b.height"></div>
+                                                <div :style="'height:' + sanitizeCssValue(b.height, '20px')"></div>
                                             </template>
                                             <template x-if="b.type === 'conditional'">
                                                 <div style="border: 1px dashed var(--color-primary); padding: 10px; border-radius: 6px; background: rgba(99, 102, 241, 0.05); position: relative;">
@@ -369,28 +371,28 @@
                                                     <!-- Embedded Inner Block Rendering -->
                                                     <div x-show="b.preview_visible !== false" style="pointer-events: none; margin-top: 5px;">
                                                         <template x-if="!b.innerBlock || b.innerBlock.type === 'paragraph'">
-                                                            <p :style="'margin:0; text-align:' + (b.innerBlock ? b.innerBlock.align : b.align) + '; font-size:' + (b.innerBlock ? b.innerBlock.size : b.size) + '; color:' + (b.innerBlock ? b.innerBlock.color : b.color) + '; padding:' + (b.innerBlock ? b.innerBlock.padding : b.padding) + '; white-space: pre-line;'" x-html="((b.innerBlock ? b.innerBlock.text : b.text) || '').replace(/\n/g, '<br>')"></p>
+                                                            <p :style="'margin:0; text-align:' + sanitizeCssValue(b.innerBlock ? b.innerBlock.align : b.align, 'left') + '; font-size:' + sanitizeCssValue(b.innerBlock ? b.innerBlock.size : b.size, '16px') + '; color:' + sanitizeCssValue(b.innerBlock ? b.innerBlock.color : b.color, '#374151') + '; padding:' + sanitizeCssValue(b.innerBlock ? b.innerBlock.padding : b.padding, '10px 0') + '; white-space: pre-line;'" x-html="sanitizeBlockHtml(b.innerBlock ? b.innerBlock.text : b.text, true)"></p>
                                                         </template>
                                                         <template x-if="b.innerBlock && b.innerBlock.type === 'heading'">
-                                                            <h1 :style="'margin:0; text-align:' + b.innerBlock.align + '; font-size:' + b.innerBlock.size + '; color:' + b.innerBlock.color + '; padding:' + b.innerBlock.padding" x-html="b.innerBlock.text"></h1>
+                                                            <h1 :style="'margin:0; text-align:' + sanitizeCssValue(b.innerBlock.align, 'center') + '; font-size:' + sanitizeCssValue(b.innerBlock.size, '28px') + '; color:' + sanitizeCssValue(b.innerBlock.color, '#111827') + '; padding:' + sanitizeCssValue(b.innerBlock.padding, '10px 0')" x-html="sanitizeBlockHtml(b.innerBlock.text)"></h1>
                                                         </template>
                                                         <template x-if="b.innerBlock && b.innerBlock.type === 'button'">
-                                                            <div :style="'text-align:' + b.innerBlock.align + '; padding: 12px 0;'">
-                                                                <span :style="'display:inline-block; padding:' + b.innerBlock.padding + '; background-color:' + b.innerBlock.bg_color + '; color:' + b.innerBlock.text_color + '; font-weight:bold; border-radius:' + b.innerBlock.border_radius + '; text-decoration:none; font-size:14px;'" x-text="b.innerBlock.text"></span>
+                                                            <div :style="'text-align:' + sanitizeCssValue(b.innerBlock.align, 'center') + '; padding: 12px 0;'">
+                                                                <span :style="'display:inline-block; padding:' + sanitizeCssValue(b.innerBlock.padding, '12px 24px') + '; background-color:' + sanitizeCssValue(b.innerBlock.bg_color, '#4f46e5') + '; color:' + sanitizeCssValue(b.innerBlock.text_color, '#ffffff') + '; font-weight:bold; border-radius:' + sanitizeCssValue(b.innerBlock.border_radius, '6px') + '; text-decoration:none; font-size:14px;'" x-text="b.innerBlock.text"></span>
                                                             </div>
                                                         </template>
                                                         <template x-if="b.innerBlock && b.innerBlock.type === 'image'">
                                                             <div style="text-align: center; width: 100%;">
-                                                                <img :src="b.innerBlock.url || 'https://picsum.photos/600/300'" :alt="b.innerBlock.alt" :style="'max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius:' + (b.innerBlock.border_radius || '0px')">
+                                                                <img :src="sanitizeUrl(b.innerBlock.url || 'https://picsum.photos/600/300', true)" :alt="b.innerBlock.alt" :style="'max-width: 100%; height: auto; display: block; margin: 0 auto; border-radius:' + sanitizeCssValue(b.innerBlock.border_radius, '0px')">
                                                             </div>
                                                         </template>
                                                         <template x-if="b.innerBlock && b.innerBlock.type === 'divider'">
-                                                            <div :style="'padding:' + b.innerBlock.padding">
-                                                                <hr :style="'border:none; border-top:' + b.innerBlock.height + ' solid ' + b.innerBlock.color">
+                                                            <div :style="'padding:' + sanitizeCssValue(b.innerBlock.padding, '20px 0')">
+                                                                <hr :style="'border:none; border-top:' + sanitizeCssValue(b.innerBlock.height, '1px') + ' solid ' + sanitizeCssValue(b.innerBlock.color, '#e5e7eb')">
                                                             </div>
                                                         </template>
                                                         <template x-if="b.innerBlock && b.innerBlock.type === 'spacer'">
-                                                            <div :style="'height:' + b.innerBlock.height"></div>
+                                                            <div :style="'height:' + sanitizeCssValue(b.innerBlock.height, '20px')"></div>
                                                         </template>
                                                     </div>
                                                     <div x-show="b.preview_visible === false" style="font-size: 11px; color: var(--text-muted); font-style: italic; pointer-events: none; margin-top: 5px; text-align: center; padding: 10px; border: 1px dashed rgba(255,255,255,0.05);">

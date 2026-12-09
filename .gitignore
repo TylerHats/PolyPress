@@ -59,6 +59,8 @@ backend/*.db-wal
 # Runtime secrets
 .polypress_secret
 backend/.polypress_secret
+.polypress_master.key
+backend/.polypress_master.key
 
 # Certificate stores
 certs/

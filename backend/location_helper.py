@@ -78,12 +78,20 @@ def download_geoip_db():
         tmp_path = f"{GEOIP_DB_PATH}.tmp"
         with urllib.request.urlopen(req, timeout=20) as response, open(tmp_path, 'wb') as out_file:
             shutil.copyfileobj(response, out_file)
+        # Validate MaxMind DB header/readability before replacing any live database
+        with maxminddb.open_database(tmp_path) as check_reader:
+            check_reader.get("8.8.8.8")
         os.replace(tmp_path, GEOIP_DB_PATH)
         _geoip_download_failed_at = 0.0
         logger.info("Offline GeoIP database downloaded successfully.")
         return True
     except Exception as e:
         _geoip_download_failed_at = time.monotonic()
+        try:
+            if os.path.exists(f"{GEOIP_DB_PATH}.tmp"):
+                os.remove(f"{GEOIP_DB_PATH}.tmp")
+        except Exception:
+            pass
         logger.error(f"Failed to download offline GeoIP database: {e}")
         return False
     finally:
@@ -157,16 +165,16 @@ def parse_user_agent(ua: str) -> tuple[str, str]:
         app = "Outlook App"
     elif "applemail" in ua_lower or "microsoft office" in ua_lower or "thunderbird" in ua_lower:
         app = "Desktop Email Client"
-    elif "chrome" in ua_lower and "safari" in ua_lower and "edge" not in ua_lower and "opr" not in ua_lower:
+    elif "edg/" in ua_lower or "edge/" in ua_lower or "edge" in ua_lower:
+        app = "Edge Browser"
+    elif "opr/" in ua_lower or "opera" in ua_lower:
+        app = "Opera Browser"
+    elif "chrome" in ua_lower and "safari" in ua_lower:
         app = "Chrome Browser"
     elif "safari" in ua_lower and "chrome" not in ua_lower:
         app = "Safari Browser"
     elif "firefox" in ua_lower:
         app = "Firefox Browser"
-    elif "edge" in ua_lower or "edg/" in ua_lower:
-        app = "Edge Browser"
-    elif "opera" in ua_lower or "opr" in ua_lower:
-        app = "Opera Browser"
     elif "mozilla" in ua_lower:
         app = "Web Browser / Mail Client"
         
@@ -212,29 +220,34 @@ def log_subscriber_activity(db, tenant_id: int, subscriber_id: int, ip_address: 
             location=location
         )
         db.add(activity)
-        db.commit()
-        
+        db.flush()
+
         # 2. Update subscriber most recent location
         sub = db.query(Subscriber).filter(Subscriber.id == subscriber_id).first()
         if sub:
             sub.ip_location = location
-            db.commit()
-            
-        # 3. Clean up records beyond the last 15
-        records = db.query(SubscriberActivity)\
-            .filter(SubscriberActivity.subscriber_id == subscriber_id)\
-            .order_by(SubscriberActivity.created_at.desc())\
-            .all()
-            
-        if len(records) > 15:
-            boundary_time = records[14].created_at
-            db.query(SubscriberActivity)\
-                .filter(
-                    SubscriberActivity.subscriber_id == subscriber_id,
-                    SubscriberActivity.created_at < boundary_time
-                )\
-                .delete()
-            db.commit()
-            
+
+        # 3. Clean up records beyond the last 15 within the same transaction
+        stale_ids = [
+            row[0]
+            for row in (
+                db.query(SubscriberActivity.id)
+                .filter(SubscriberActivity.subscriber_id == subscriber_id)
+                .order_by(SubscriberActivity.created_at.desc(), SubscriberActivity.id.desc())
+                .offset(15)
+                .all()
+            )
+        ]
+        if stale_ids:
+            db.query(SubscriberActivity).filter(SubscriberActivity.id.in_(stale_ids)).delete(
+                synchronize_session=False
+            )
+
+        db.commit()
+
     except Exception as e:
         logger.error(f"Error logging subscriber activity: {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass

@@ -14,4 +14,9 @@ services:
     environment:
       - INVOCATION_ID=docker  # Let PolyPress know it's managed, enabling systemd-like auto-restart warnings
       - DATABASE_URL=sqlite:////app/data/polypress.db
+      # Recommended production hardening environment variables:
+      # - POLYPRESS_MASTER_KEY=<generate with: python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())">
+      # - JWT_SECRET_KEY=<generate a strong random 64-char secret>
+      # - FORWARDED_ALLOW_IPS=127.0.0.1,::1  # Or set to your trusted reverse-proxy IP/CIDR
+      # - CORS_ALLOW_ORIGINS=https://your-domain.example.com
     restart: unless-stopped

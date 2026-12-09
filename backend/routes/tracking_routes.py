@@ -8,7 +8,7 @@ from fastapi.responses import Response, RedirectResponse
 from sqlalchemy.orm import Session
 import auth
 import database as db_mod
-from database import get_db, Campaign, TrackingLog, Subscriber
+from database import get_db, Campaign, TrackingLog, Subscriber, utcnow
 from analytics_service import real_tracking_filter
 
 router = APIRouter(prefix="/api/track", tags=["tracking"])
@@ -41,9 +41,14 @@ def _is_url_in_campaign_html(campaign: Campaign, target_url: str) -> bool:
 @router.get("/open/{campaign_id}/{subscriber_id}.gif")
 def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Session = Depends(get_db)):
     try:
-        # Resolve campaign and subscriber
+        # Resolve campaign and enforce same-tenant subscriber isolation
         campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
-        subscriber = db.query(Subscriber).filter(Subscriber.id == subscriber_id).first()
+        subscriber = None
+        if campaign and campaign.tenant_id is not None:
+            subscriber = db.query(Subscriber).filter(
+                Subscriber.id == subscriber_id,
+                Subscriber.tenant_id == campaign.tenant_id,
+            ).first()
         
         if campaign and subscriber:
             # Check for existing REAL (non-bot) open so image proxy pre-fetches don't suppress human opens
@@ -57,7 +62,8 @@ def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Sessi
             from database import QueueItem
             queue_item = db.query(QueueItem).filter(
                 QueueItem.campaign_id == campaign_id,
-                QueueItem.subscriber_id == subscriber_id
+                QueueItem.subscriber_id == subscriber_id,
+                QueueItem.tenant_id == campaign.tenant_id,
             ).first()
             ab_variant = queue_item.ab_variant if queue_item else None
 
@@ -85,7 +91,7 @@ def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Sessi
                         {Campaign.open_count: func.coalesce(Campaign.open_count, 0) + 1}
                     )
                     
-                subscriber.last_open_at = datetime.utcnow()
+                subscriber.last_open_at = utcnow()
                 subscriber.opens_count = (subscriber.opens_count or 0) + 1
             
             db.commit()
@@ -110,6 +116,10 @@ def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Sessi
                 trigger_engagement_recalc(subscriber_id)
     except Exception as e:
         # Fail silently to avoid showing broken pixel image in email clients
+        try:
+            db.rollback()
+        except Exception:
+            pass
         print(f"Tracking open error: {e}")
         
     return Response(
@@ -132,24 +142,32 @@ def track_click(
     sig: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
-    # Validate redirect scheme and prevent arbitrary Open Redirect abuse
+    # Validate redirect scheme and prevent arbitrary Open Redirect / control-char injection
+    if not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise HTTPException(status_code=400, detail="Invalid redirect URL")
     parsed_target = urllib.parse.urlparse(url)
-    if parsed_target.scheme not in ("http", "https") or not parsed_target.netloc:
+    if parsed_target.scheme.lower() not in ("http", "https") or not parsed_target.netloc or not parsed_target.hostname:
         raise HTTPException(status_code=400, detail="Invalid redirect URL")
 
     campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
-    sig_valid = bool(sig is not None and auth.verify_url_token(f"click:{campaign_id}:{subscriber_id}:{url}", sig))
-    if not sig_valid and not _is_url_in_campaign_html(campaign, url):
+    sig_valid = bool(campaign and sig is not None and auth.verify_url_token(f"click:{campaign_id}:{subscriber_id}:{url}", sig))
+    if not campaign or (not sig_valid and not _is_url_in_campaign_html(campaign, url)):
         raise HTTPException(status_code=403, detail="Untrusted or invalid tracking redirect URL")
 
     try:
-        subscriber = db.query(Subscriber).filter(Subscriber.id == subscriber_id).first()
+        subscriber = None
+        if campaign and campaign.tenant_id is not None:
+            subscriber = db.query(Subscriber).filter(
+                Subscriber.id == subscriber_id,
+                Subscriber.tenant_id == campaign.tenant_id,
+            ).first()
         
         if campaign and subscriber:
             from database import QueueItem
             queue_item = db.query(QueueItem).filter(
                 QueueItem.campaign_id == campaign_id,
-                QueueItem.subscriber_id == subscriber_id
+                QueueItem.subscriber_id == subscriber_id,
+                QueueItem.tenant_id == campaign.tenant_id,
             ).first()
             ab_variant = queue_item.ab_variant if queue_item else None
 
@@ -198,6 +216,10 @@ def track_click(
                 from engagement_service import trigger_engagement_recalc
                 trigger_engagement_recalc(subscriber_id)
     except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
         print(f"Tracking click error: {e}")
         
     return RedirectResponse(url=url)

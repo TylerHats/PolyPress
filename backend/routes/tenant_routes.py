@@ -2,18 +2,21 @@ import time
 import threading
 import concurrent.futures
 import ipaddress
+import ssl
 import socket
 import urllib.request
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status, Body
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
 import dns.resolver
 import database as db_mod
-from database import get_db, Tenant, User, GlobalSettings, QueueItem, Subscriber
+from database import get_db, Tenant, User, GlobalSettings, QueueItem, Subscriber, SuppressionEntry, utcnow
 import auth
 from security_utils import is_safe_mail_host, is_safe_outbound_url
+from suppression_service import add_suppression, normalize_email
 
 router = APIRouter(prefix="/api/tenants", tags=["tenants"])
 
@@ -45,6 +48,36 @@ def get_cached_public_ip(force_refresh: bool = False) -> str:
     return _cached_public_ip or "unknown"
 
 
+def _validate_mail_hosts_in_payload(payload: dict) -> None:
+    """Validate optional smtp_host and imap_host fields against SSRF targets before saving."""
+    if not isinstance(payload, dict):
+        return
+    for field_name in ("smtp_host", "imap_host"):
+        raw_val = payload.get(field_name)
+        if raw_val is not None:
+            cleaned = str(raw_val).strip()
+            if cleaned:
+                is_safe, reason = is_safe_mail_host(cleaned)
+                if not is_safe:
+                    raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {reason}")
+
+
+def _parse_bounded_int(val, field_name: str, min_val: int, max_val: int, allow_none: bool = True):
+    if val is None or val == "":
+        if allow_none:
+            return None
+        raise HTTPException(status_code=400, detail=f"{field_name} is required")
+    if isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be an integer")
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be an integer")
+    if num < min_val or num > max_val:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be between {min_val} and {max_val}")
+    return num
+
+
 def _serialize_tenant_safe(t: Tenant) -> dict:
     """Serialize Tenant omitting sensitive secrets (smtp_password, imap_password, dkim_private_key)."""
     return {
@@ -73,6 +106,7 @@ def _serialize_tenant_safe(t: Tenant) -> dict:
         "max_sending_threads": t.max_sending_threads,
         "queue_send_order": getattr(t, "queue_send_order", None) or "default",
         "bounce_email": t.bounce_email,
+        "verp_enabled": bool(getattr(t, "verp_enabled", True) if getattr(t, "verp_enabled", None) is not None else True),
         "bounce_provider": t.bounce_provider,
         "bounce_webhook_token": t.bounce_webhook_token,
         "double_opt_in": t.double_opt_in,
@@ -188,6 +222,8 @@ def create_tenant(payload: dict = Body(...), db: Session = Depends(get_db), curr
     name = payload.get("name")
     if not name:
         raise HTTPException(status_code=400, detail="Tenant name required")
+
+    _validate_mail_hosts_in_payload(payload)
         
     existing = db.query(Tenant).filter(Tenant.name == name).first()
     if existing:
@@ -197,10 +233,15 @@ def create_tenant(payload: dict = Body(...), db: Session = Depends(get_db), curr
     if raw_order not in VALID_QUEUE_SEND_ORDERS:
         raw_order = "default"
         
+    smtp_port = _parse_bounded_int(payload.get("smtp_port"), "smtp_port", 1, 65535, allow_none=True)
+    imap_port = _parse_bounded_int(payload.get("imap_port"), "imap_port", 1, 65535, allow_none=True)
+    speed_limit = _parse_bounded_int(payload.get("speed_emails_per_hour", 500), "speed_emails_per_hour", 0, 10000000, allow_none=False)
+    max_threads = _parse_bounded_int(payload.get("max_sending_threads", 10), "max_sending_threads", 1, 500, allow_none=False)
+
     tenant = Tenant(
         name=name,
-        smtp_host=payload.get("smtp_host"),
-        smtp_port=payload.get("smtp_port"),
+        smtp_host=(payload.get("smtp_host") or "").strip() or None,
+        smtp_port=smtp_port,
         smtp_username=payload.get("smtp_username"),
         smtp_password=payload.get("smtp_password"),
         smtp_use_ssl=payload.get("smtp_use_ssl", False),
@@ -209,14 +250,15 @@ def create_tenant(payload: dict = Body(...), db: Session = Depends(get_db), curr
         dkim_domain=payload.get("dkim_domain"),
         dkim_selector=payload.get("dkim_selector", "polypress"),
         mta_from_prefix=payload.get("mta_from_prefix", "noreply"),
-        imap_host=payload.get("imap_host"),
-        imap_port=payload.get("imap_port"),
+        imap_host=(payload.get("imap_host") or "").strip() or None,
+        imap_port=imap_port,
         imap_username=payload.get("imap_username"),
         imap_password=payload.get("imap_password"),
         imap_use_ssl=payload.get("imap_use_ssl", True),
-        speed_emails_per_hour=payload.get("speed_emails_per_hour", 500),
+        speed_emails_per_hour=speed_limit,
         bounce_email=payload.get("bounce_email"),
-        max_sending_threads=payload.get("max_sending_threads", 10),
+        verp_enabled=bool(payload.get("verp_enabled", True)),
+        max_sending_threads=max_threads,
         queue_send_order=raw_order,
     )
     
@@ -308,13 +350,21 @@ def update_global_settings(payload: dict = Body(...), db: Session = Depends(get_
     settings.oidc_tenant_user_value = payload.get("oidc_tenant_user_value", settings.oidc_tenant_user_value)
     
     # Auto Backup configuration
-    settings.backup_interval_hours = int(payload.get("backup_interval_hours", settings.backup_interval_hours or 0))
-    settings.backup_retention_count = int(payload.get("backup_retention_count", settings.backup_retention_count or 10))
+    if "backup_interval_hours" in payload:
+        settings.backup_interval_hours = _parse_bounded_int(
+            payload["backup_interval_hours"], "backup_interval_hours", 0, 8760, allow_none=False
+        )
+    if "backup_retention_count" in payload:
+        settings.backup_retention_count = _parse_bounded_int(
+            payload["backup_retention_count"], "backup_retention_count", 0, 1000, allow_none=False
+        )
     
     # Global SMTP relay fallback settings
-    settings.smtp_host = payload.get("smtp_host", settings.smtp_host)
+    _validate_mail_hosts_in_payload(payload)
+    if "smtp_host" in payload:
+        settings.smtp_host = (payload.get("smtp_host") or "").strip() or None
     if "smtp_port" in payload:
-        settings.smtp_port = int(payload["smtp_port"]) if payload["smtp_port"] else None
+        settings.smtp_port = _parse_bounded_int(payload["smtp_port"], "smtp_port", 1, 65535, allow_none=True)
     settings.smtp_username = payload.get("smtp_username", settings.smtp_username)
     if payload.get("smtp_password"):
         settings.smtp_password = payload["smtp_password"]
@@ -323,14 +373,28 @@ def update_global_settings(payload: dict = Body(...), db: Session = Depends(get_
     
     # Global Worker & Concurrency Scaling Settings
     if "max_global_sending_threads" in payload:
-        settings.max_global_sending_threads = max(1, int(payload["max_global_sending_threads"]))
+        settings.max_global_sending_threads = _parse_bounded_int(
+            payload["max_global_sending_threads"], "max_global_sending_threads", 1, 500, allow_none=False
+        )
     if "max_domain_sending_threads" in payload:
-        settings.max_domain_sending_threads = max(1, int(payload["max_domain_sending_threads"]))
+        settings.max_domain_sending_threads = _parse_bounded_int(
+            payload["max_domain_sending_threads"], "max_domain_sending_threads", 1, 500, allow_none=False
+        )
     if "smtp_connection_reuse" in payload:
         settings.smtp_connection_reuse = bool(payload["smtp_connection_reuse"])
     
     db.commit()
     db.refresh(settings)
+    try:
+        from sending_worker import invalidate_global_settings_cache
+        invalidate_global_settings_cache()
+    except Exception:
+        pass
+    try:
+        from main import invalidate_index_cache
+        invalidate_index_cache()
+    except Exception:
+        pass
     return _serialize_global_settings_safe(settings)
 
 
@@ -361,12 +425,16 @@ def update_my_tenant(payload: dict = Body(...), db: Session = Depends(get_db), c
     tenant = db.query(Tenant).filter(Tenant.id == current_user.tenant_id).first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+
+    _validate_mail_hosts_in_payload(payload)
         
     tenant.name = payload.get("name", tenant.name)
     tenant.logo_path = payload.get("logo_path", tenant.logo_path)
     
-    tenant.smtp_host = payload.get("smtp_host", tenant.smtp_host)
-    tenant.smtp_port = payload.get("smtp_port", tenant.smtp_port)
+    if "smtp_host" in payload:
+        tenant.smtp_host = (payload.get("smtp_host") or "").strip() or None
+    if "smtp_port" in payload:
+        tenant.smtp_port = _parse_bounded_int(payload.get("smtp_port"), "smtp_port", 1, 65535, allow_none=True)
     tenant.smtp_username = payload.get("smtp_username", tenant.smtp_username)
     if payload.get("smtp_password"):
         tenant.smtp_password = payload.get("smtp_password")
@@ -378,8 +446,10 @@ def update_my_tenant(payload: dict = Body(...), db: Session = Depends(get_db), c
     tenant.dkim_selector = payload.get("dkim_selector", tenant.dkim_selector)
     tenant.mta_from_prefix = payload.get("mta_from_prefix", tenant.mta_from_prefix)
     
-    tenant.imap_host = payload.get("imap_host", tenant.imap_host)
-    tenant.imap_port = payload.get("imap_port", tenant.imap_port)
+    if "imap_host" in payload:
+        tenant.imap_host = (payload.get("imap_host") or "").strip() or None
+    if "imap_port" in payload:
+        tenant.imap_port = _parse_bounded_int(payload.get("imap_port"), "imap_port", 1, 65535, allow_none=True)
     tenant.imap_username = payload.get("imap_username", tenant.imap_username)
     if payload.get("imap_password"):
         tenant.imap_password = payload.get("imap_password")
@@ -390,16 +460,20 @@ def update_my_tenant(payload: dict = Body(...), db: Session = Depends(get_db), c
     if "bounce_webhook_token" in payload and payload["bounce_webhook_token"]:
         tenant.bounce_webhook_token = payload["bounce_webhook_token"]
         
-    tenant.speed_emails_per_hour = payload.get("speed_emails_per_hour", tenant.speed_emails_per_hour)
-    if "max_sending_threads" in payload and payload["max_sending_threads"]:
-        tenant.max_sending_threads = max(1, int(payload["max_sending_threads"]))
+    if "speed_emails_per_hour" in payload:
+        tenant.speed_emails_per_hour = _parse_bounded_int(payload["speed_emails_per_hour"], "speed_emails_per_hour", 0, 10000000, allow_none=False)
+    if "max_sending_threads" in payload and payload["max_sending_threads"] is not None:
+        tenant.max_sending_threads = _parse_bounded_int(payload["max_sending_threads"], "max_sending_threads", 1, 500, allow_none=False)
     if "queue_send_order" in payload:
         raw_order = (payload.get("queue_send_order") or "default").strip().lower()
         if raw_order in VALID_QUEUE_SEND_ORDERS:
             tenant.queue_send_order = raw_order
     tenant.bounce_email = payload.get("bounce_email", tenant.bounce_email)
+    if "verp_enabled" in payload:
+        tenant.verp_enabled = bool(payload["verp_enabled"])
     tenant.double_opt_in = payload.get("double_opt_in", tenant.double_opt_in)
-    tenant.retry_interval_minutes = payload.get("retry_interval_minutes", tenant.retry_interval_minutes)
+    if "retry_interval_minutes" in payload:
+        tenant.retry_interval_minutes = _parse_bounded_int(payload["retry_interval_minutes"], "retry_interval_minutes", 1, 10080, allow_none=False)
     
     if "sending_ip_override" in payload:
         tenant.sending_ip_override = payload["sending_ip_override"].strip() if payload["sending_ip_override"] else None
@@ -581,9 +655,9 @@ def test_smtp_settings(payload: dict = Body(...), db: Session = Depends(get_db),
     
     try:
         if mock_tenant.direct_send:
-            success, is_transient, code, msg = send_direct_mta(mock_item, mock_tenant)
+            success, is_transient, code, msg, _is_bounce = send_direct_mta(mock_item, mock_tenant)
         else:
-            success, is_transient, code, msg = send_external_smtp(mock_item, mock_tenant)
+            success, is_transient, code, msg, _is_bounce = send_external_smtp(mock_item, mock_tenant)
             
         if success:
             return {"success": True, "detail": "Test email dispatched successfully! Please check your inbox."}
@@ -683,6 +757,7 @@ def test_imap_loopback_send(payload: dict = Body(...), db: Session = Depends(get
     from sending_worker import send_direct_mta, send_external_smtp, QueueItem
     mock_item = QueueItem(
         id=7777,
+        tenant_id=db_tenant.id,
         campaign_id=9999,
         subscriber_id=8888,
         email=target_email,
@@ -730,9 +805,9 @@ def test_imap_loopback_send(payload: dict = Body(...), db: Session = Depends(get
     
     try:
         if mock_tenant.direct_send:
-            success, is_transient, code, msg = send_direct_mta(mock_item, mock_tenant)
+            success, is_transient, code, msg, _is_bounce = send_direct_mta(mock_item, mock_tenant)
         else:
-            success, is_transient, code, msg = send_external_smtp(mock_item, mock_tenant)
+            success, is_transient, code, msg, _is_bounce = send_external_smtp(mock_item, mock_tenant)
             
         if success:
             return {"success": True, "token": token, "detail": f"Test email dispatched to {target_email}!"}
@@ -774,17 +849,18 @@ def test_imap_loopback_receive(payload: dict = Body(...), db: Session = Depends(
     import time
     from bounce_worker import parse_bounce_report
     
-    # We will search the INBOX with retry loops to wait for email arrival (up to 14 seconds)
-    start_time = time.time()
+    # We will search the INBOX with retry loops to wait for email arrival (up to 14 seconds monotonic)
+    start_time = time.monotonic()
     found_msg_id = None
     msg_bytes = None
     client = None
-    
+    ssl_ctx = ssl.create_default_context() if use_ssl else None
+
     try:
-        while time.time() - start_time < 14:
+        while time.monotonic() - start_time < 14:
             try:
                 if use_ssl:
-                    client = imaplib.IMAP4_SSL(host, port or 993, timeout=10)
+                    client = imaplib.IMAP4_SSL(host, port or 993, ssl_context=ssl_ctx, timeout=10)
                 else:
                     client = imaplib.IMAP4(host, port or 143, timeout=10)
                     
@@ -795,22 +871,29 @@ def test_imap_loopback_receive(payload: dict = Body(...), db: Session = Depends(
                 # Search for emails containing the token in the subject
                 search_term = f'SUBJECT "PolyPress Bounce Test - {token}"'
                 status, messages = client.search(None, search_term)
-                if status == "OK" and messages[0]:
+                if status == "OK" and messages and messages[0]:
                     msg_ids = messages[0].split()
                     if msg_ids:
-                        found_msg_id = msg_ids[-1] # take the latest one
+                        found_msg_id = msg_ids[-1]
                         res, data = client.fetch(found_msg_id, "(RFC822)")
-                        if res == "OK":
-                            msg_bytes = data[0][1]
-                            break
+                        if res == "OK" and data:
+                            for part in data:
+                                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                                    msg_bytes = bytes(part[1])
+                                    break
+                            if msg_bytes:
+                                break
             except Exception:
                 pass
             finally:
                 if client:
                     try:
                         client.close()
+                    except Exception:
+                        pass
+                    try:
                         client.logout()
-                    except:
+                    except Exception:
                         pass
                     client = None
             time.sleep(2)
@@ -818,13 +901,14 @@ def test_imap_loopback_receive(payload: dict = Body(...), db: Session = Depends(
         if not msg_bytes:
             raise Exception("Test email did not arrive in the bounce inbox within 14 seconds. Please try again or verify your settings.")
             
-        # Parse tracking headers
-        bounce_info = parse_bounce_report(msg_bytes)
+        # Parse tracking headers & verify HMAC correlation
+        bounce_info = parse_bounce_report(msg_bytes, expected_tenant_id=db_tenant.id)
         
         # Validate headers
         campaign_ok = bounce_info.get("campaign_id") == 9999
         subscriber_ok = bounce_info.get("subscriber_id") == 8888
         queue_item_ok = bounce_info.get("queue_item_id") == 7777
+        verified_ok = bool(bounce_info.get("verified"))
         
         # Clean up by permanently deleting the test message
         try:
@@ -852,11 +936,11 @@ def test_imap_loopback_receive(payload: dict = Body(...), db: Session = Depends(
                 except:
                     pass
                     
-        if not (campaign_ok and subscriber_ok and queue_item_ok):
-            details = f"Campaign (9999): {'OK' if campaign_ok else 'Failed'}, Subscriber (8888): {'OK' if subscriber_ok else 'Failed'}, QueueItem (7777): {'OK' if queue_item_ok else 'Failed'}"
-            raise Exception(f"Header verification failed! PolyPress could not parse tracking headers. details: {details}")
+        if not (campaign_ok and subscriber_ok and queue_item_ok and verified_ok):
+            details = f"Campaign (9999): {'OK' if campaign_ok else 'Failed'}, Subscriber (8888): {'OK' if subscriber_ok else 'Failed'}, QueueItem (7777): {'OK' if queue_item_ok else 'Failed'}, Verified HMAC: {'OK' if verified_ok else 'Failed'}"
+            raise Exception(f"Header verification failed! PolyPress could not parse/verify tracking headers. details: {details}")
             
-        return {"success": True, "detail": "Loopback processing test successful! All tracking headers parsed and verified."}
+        return {"success": True, "detail": "Loopback processing test successful! All tracking headers and HMAC signature verified."}
         
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1132,14 +1216,13 @@ def test_my_dns(db: Session = Depends(get_db), current_user: User = Depends(auth
     ptr_sources = run_concurrently(get_ptr_record)
     results["ptr"] = {"sources": ptr_sources, "status": calculate_status(ptr_sources)}
 
-    # 6. IP Blacklist Check (executed concurrently across DNSBLs and resolvers)
+    # 6. IP Blacklist Check (executed concurrently across active DNSBLs and resolvers)
     def get_blacklist_status_per_dnsbl():
         if not public_ip:
             empty_res = {"records": ["No sending IP detected/configured"], "error": None, "success": False}
             return {
                 "Spamhaus (zen.spamhaus.org)": empty_res,
                 "Spamcop (bl.spamcop.net)": empty_res,
-                "SORBS (dnsbl.sorbs.net)": empty_res
             }
         
         try:
@@ -1149,7 +1232,6 @@ def test_my_dns(db: Session = Depends(get_db), current_user: User = Depends(auth
             return {
                 "Spamhaus (zen.spamhaus.org)": clean_res,
                 "Spamcop (bl.spamcop.net)": clean_res,
-                "SORBS (dnsbl.sorbs.net)": clean_res
             }
             
         parts = public_ip.split('.')
@@ -1158,11 +1240,10 @@ def test_my_dns(db: Session = Depends(get_db), current_user: User = Depends(auth
         blacklists = {
             "Spamhaus (zen.spamhaus.org)": "zen.spamhaus.org",
             "Spamcop (bl.spamcop.net)": "bl.spamcop.net",
-            "SORBS (dnsbl.sorbs.net)": "dnsbl.sorbs.net"
         }
 
         query_results = {label: {} for label in blacklists}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             future_map = {}
             for label, dnsbl in blacklists.items():
                 query_host = f"{rev_ip}.{dnsbl}"
@@ -1187,9 +1268,14 @@ def test_my_dns(db: Session = Depends(get_db), current_user: User = Depends(auth
                 if res["error"] is not None:
                     resolver_errors.append(f"{ns_name}: {res['error']}")
                 else:
+                    # Spamhaus returns 127.255.255.* when queried over public open resolvers (not an IP listing)
+                    open_resolver_codes = [rec for rec in res["records"] if rec.startswith("127.255.")]
+                    if open_resolver_codes:
+                        resolver_errors.append(f"{ns_name}: Query blocked by public resolver policy ({', '.join(open_resolver_codes)})")
+                        continue
                     valid_queries += 1
                     for rec in res["records"]:
-                        if rec.startswith("127.0.0."):
+                        if rec.startswith("127.0.0.") and rec != "127.0.0.1":
                             listed_ips.append(rec)
                             
             if listed_ips:
@@ -1222,14 +1308,22 @@ def get_detected_ip(force: bool = False, current_user: User = Depends(auth.requi
     return {"public_ip": get_cached_public_ip(force_refresh=force)}
 
 @router.get("/my/queue")
-def get_my_queue(db: Session = Depends(get_db), current_user: User = Depends(auth.require_tenant_admin)):
+def get_my_queue(
+    offset: int = 0,
+    limit: int = 200,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="User not associated with a tenant")
-        
+
+    safe_offset = max(0, int(offset or 0))
+    safe_limit = max(1, min(int(limit or 200), 1000))
+
     items = db.query(QueueItem).filter(
         QueueItem.tenant_id == current_user.tenant_id,
         QueueItem.status.in_(["pending", "sending", "deferred"])
-    ).order_by(QueueItem.created_at.desc()).all()
+    ).order_by(QueueItem.created_at.desc(), QueueItem.id.desc()).offset(safe_offset).limit(safe_limit).all()
     
     return [
         {
@@ -1271,6 +1365,8 @@ def update_tenant(tenant_id: int, payload: dict = Body(...), db: Session = Depen
     tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+
+    _validate_mail_hosts_in_payload(payload)
         
     name = payload.get("name")
     if name and name != tenant.name:
@@ -1284,9 +1380,24 @@ def update_tenant(tenant_id: int, payload: dict = Body(...), db: Session = Depen
     if "direct_send" in payload:
         tenant.direct_send = payload["direct_send"]
         
-    for field in ["smtp_host", "smtp_port", "smtp_username", "smtp_use_ssl", "smtp_use_tls", "dkim_selector", "mta_from_prefix", "imap_host", "imap_port", "imap_username", "imap_use_ssl", "imap_delete_processed", "speed_emails_per_hour", "bounce_email", "retry_interval_minutes", "double_opt_in_subject", "double_opt_in_body_blocks", "double_opt_in_body_html", "email_footer_blocks", "email_footer_html", "sending_ip_override", "max_sending_threads"]:
+    for field in ["smtp_host", "smtp_username", "smtp_use_ssl", "smtp_use_tls", "dkim_selector", "mta_from_prefix", "imap_host", "imap_username", "imap_use_ssl", "imap_delete_processed", "bounce_email", "double_opt_in_subject", "double_opt_in_body_blocks", "double_opt_in_body_html", "email_footer_blocks", "email_footer_html", "sending_ip_override"]:
         if field in payload:
-            setattr(tenant, field, payload[field])
+            val = payload[field]
+            if field in ("smtp_host", "imap_host") and val is not None:
+                val = str(val).strip() or None
+            setattr(tenant, field, val)
+    if "smtp_port" in payload:
+        tenant.smtp_port = _parse_bounded_int(payload.get("smtp_port"), "smtp_port", 1, 65535, allow_none=True)
+    if "imap_port" in payload:
+        tenant.imap_port = _parse_bounded_int(payload.get("imap_port"), "imap_port", 1, 65535, allow_none=True)
+    if "speed_emails_per_hour" in payload:
+        tenant.speed_emails_per_hour = _parse_bounded_int(payload["speed_emails_per_hour"], "speed_emails_per_hour", 0, 10000000, allow_none=False)
+    if "retry_interval_minutes" in payload:
+        tenant.retry_interval_minutes = _parse_bounded_int(payload["retry_interval_minutes"], "retry_interval_minutes", 1, 10080, allow_none=False)
+    if "max_sending_threads" in payload and payload["max_sending_threads"] is not None:
+        tenant.max_sending_threads = _parse_bounded_int(payload["max_sending_threads"], "max_sending_threads", 1, 500, allow_none=False)
+    if "verp_enabled" in payload:
+        tenant.verp_enabled = bool(payload["verp_enabled"])
             
     if "queue_send_order" in payload:
         raw_order = (payload.get("queue_send_order") or "default").strip().lower()
@@ -1332,10 +1443,17 @@ def delete_tenant(tenant_id: int, db: Session = Depends(get_db), current_user: U
     db.query(db_mod.Subscriber).filter(db_mod.Subscriber.tenant_id == tenant_id).delete(synchronize_session=False)
     db.query(db_mod.SubscriberList).filter(db_mod.SubscriberList.tenant_id == tenant_id).delete(synchronize_session=False)
     db.query(db_mod.ApiKey).filter(db_mod.ApiKey.tenant_id == tenant_id).delete(synchronize_session=False)
+    db.query(db_mod.WebhookDelivery).filter(db_mod.WebhookDelivery.tenant_id == tenant_id).delete(synchronize_session=False)
     db.query(db_mod.WebhookSubscription).filter(db_mod.WebhookSubscription.tenant_id == tenant_id).delete(synchronize_session=False)
+    db.query(db_mod.SuppressionEntry).filter(db_mod.SuppressionEntry.tenant_id == tenant_id).delete(synchronize_session=False)
 
     db.delete(tenant)
     db.commit()
+    try:
+        import webhook_dispatcher
+        webhook_dispatcher.invalidate_webhook_subscription_cache()
+    except ImportError:
+        pass
     return {"detail": "Tenant deleted"}
 
 @router.post("/reset/history")
@@ -1380,7 +1498,9 @@ def reset_all(db: Session = Depends(get_db), current_user: User = Depends(auth.r
         db.query(db_mod.Subscriber).delete()
         db.query(db_mod.SubscriberList).delete()
         db.query(db_mod.ApiKey).delete()
+        db.query(db_mod.WebhookDelivery).delete()
         db.query(db_mod.WebhookSubscription).delete()
+        db.query(db_mod.SuppressionEntry).delete()
         db.query(db_mod.User).delete()
         db.query(db_mod.Tenant).delete()
         db.query(db_mod.GlobalSettings).delete()
@@ -1408,20 +1528,36 @@ def reset_all(db: Session = Depends(get_db), current_user: User = Depends(auth.r
                 os.remove(os.path.join(backup_dir, f))
             except Exception:
                 pass
-                
+
+    import sys as _sys
+    try:
+        import webhook_dispatcher
+        webhook_dispatcher.invalidate_webhook_subscription_cache()
+    except ImportError:
+        pass
+    try:
+        import sending_worker
+        sending_worker.clear_mx_cache()
+    except ImportError:
+        pass
+    for mod_name in ("main", "backend.main"):
+        mod = _sys.modules.get(mod_name)
+        if mod and hasattr(mod, "invalidate_index_cache"):
+            mod.invalidate_index_cache()
+
     return {"status": "success", "detail": "Program has been fully reset. Returning to onboarding."}
 
 @router.get("/my/delivery-diagnostics")
 def get_delivery_diagnostics(
     db: Session = Depends(get_db),
-    current_user: User = Depends(auth.get_current_user)
+    current_user: User = Depends(auth.require_tenant_admin)
 ):
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="User not associated with a tenant")
         
     tenant_id = current_user.tenant_id
     
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from database import QueueItem, Tenant
     from sending_worker import get_active_threads_for_tenant
     
@@ -1429,27 +1565,36 @@ def get_delivery_diagnostics(
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
         
-    one_hour_ago = datetime.utcnow() - timedelta(hours=1)
-    one_day_ago = datetime.utcnow() - timedelta(hours=24)
+    now_utc = utcnow()
+    one_hour_ago = now_utc - timedelta(hours=1)
+    one_day_ago = now_utc - timedelta(hours=24)
     
     active_threads = get_active_threads_for_tenant(tenant_id)
-    pending_count = db.query(QueueItem).filter(QueueItem.tenant_id == tenant_id, QueueItem.status == "pending").count()
-    sending_count = db.query(QueueItem).filter(QueueItem.tenant_id == tenant_id, QueueItem.status == "sending").count()
-    sent_count = db.query(QueueItem).filter(QueueItem.tenant_id == tenant_id, QueueItem.status == "sent").count()
-    failed_count = db.query(QueueItem).filter(QueueItem.tenant_id == tenant_id, QueueItem.status == "failed").count()
-    deferred_count = db.query(QueueItem).filter(QueueItem.tenant_id == tenant_id, QueueItem.status == "deferred").count()
-    
-    sent_last_hour = db.query(QueueItem).filter(
-        QueueItem.tenant_id == tenant_id,
-        QueueItem.status == "sent",
-        QueueItem.updated_at >= one_hour_ago
-    ).count()
-    
-    sent_last_24h = db.query(QueueItem).filter(
-        QueueItem.tenant_id == tenant_id,
-        QueueItem.status == "sent",
-        QueueItem.updated_at >= one_day_ago
-    ).count()
+    status_counts = dict(
+        db.query(QueueItem.status, func.count(QueueItem.id))
+        .filter(QueueItem.tenant_id == tenant_id)
+        .group_by(QueueItem.status)
+        .all()
+    )
+    pending_count = int(status_counts.get("pending", 0))
+    sending_count = int(status_counts.get("sending", 0))
+    sent_count = int(status_counts.get("sent", 0))
+    failed_count = int(status_counts.get("failed", 0))
+    deferred_count = int(status_counts.get("deferred", 0))
+
+    window_row = (
+        db.query(
+            func.sum(case((QueueItem.updated_at >= one_hour_ago, 1), else_=0)),
+            func.sum(case((QueueItem.updated_at >= one_day_ago, 1), else_=0)),
+        )
+        .filter(
+            QueueItem.tenant_id == tenant_id,
+            QueueItem.status == "sent",
+        )
+        .first()
+    )
+    sent_last_hour = int((window_row[0] if window_row else 0) or 0)
+    sent_last_24h = int((window_row[1] if window_row else 0) or 0)
     
     recent_failures = db.query(QueueItem).filter(
         QueueItem.tenant_id == tenant_id,
@@ -1502,7 +1647,7 @@ def flush_tenant_queue(
     if not current_user.tenant_id:
         raise HTTPException(status_code=400, detail="User not associated with a tenant")
         
-    now = datetime.utcnow()
+    now = utcnow()
     updated = db.query(QueueItem).filter(
         QueueItem.tenant_id == current_user.tenant_id,
         QueueItem.status.in_(["pending", "deferred"])
@@ -1557,3 +1702,112 @@ def purge_tenant_queue(
     ).delete(synchronize_session=False)
     db.commit()
     return {"detail": f"Purged outbox queue ({purged_count} items cleared)."}
+
+
+# TENANT-WIDE GLOBAL SUPPRESSION LIST CRUD
+
+@router.get("/my/suppressions")
+def list_my_suppressions(
+    search: str = "",
+    reason: str = "",
+    page: int = 1,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=400, detail="User is not associated with any tenant")
+
+    safe_page = max(1, int(page or 1))
+    safe_limit = max(1, min(int(limit or 50), 200))
+
+    query = db.query(SuppressionEntry).filter(SuppressionEntry.tenant_id == current_user.tenant_id)
+    if search and search.strip():
+        query = query.filter(SuppressionEntry.email.ilike(f"%{search.strip()}%"))
+    if reason and reason.strip():
+        query = query.filter(SuppressionEntry.reason == reason.strip().lower())
+
+    total = query.count()
+    rows = (
+        query.order_by(SuppressionEntry.created_at.desc(), SuppressionEntry.id.desc())
+        .offset((safe_page - 1) * safe_limit)
+        .limit(safe_limit)
+        .all()
+    )
+    return {
+        "total": total,
+        "page": safe_page,
+        "limit": safe_limit,
+        "suppressions": [
+            {
+                "id": r.id,
+                "tenant_id": r.tenant_id,
+                "email": r.email,
+                "reason": r.reason,
+                "source": r.source,
+                "details": r.details,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.post("/my/suppressions")
+def create_my_suppression(
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=400, detail="User is not associated with any tenant")
+
+    email = normalize_email(payload.get("email"))
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Valid email address is required")
+
+    reason = (payload.get("reason") or "manual").strip().lower()
+    if reason not in ("manual", "unsubscribe", "hard_bounce", "complaint"):
+        raise HTTPException(status_code=400, detail="Invalid suppression reason")
+
+    entry = add_suppression(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        email=email,
+        reason=reason,
+        source=payload.get("source") or f"Admin ({current_user.email})",
+        details=payload.get("details"),
+        sync_subscribers=True,
+    )
+    db.commit()
+    db.refresh(entry)
+    return {
+        "id": entry.id,
+        "tenant_id": entry.tenant_id,
+        "email": entry.email,
+        "reason": entry.reason,
+        "source": entry.source,
+        "details": entry.details,
+        "created_at": entry.created_at.isoformat() if entry.created_at else None,
+    }
+
+
+@router.delete("/my/suppressions/{suppression_id}")
+def delete_my_suppression(
+    suppression_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=400, detail="User is not associated with any tenant")
+
+    entry = db.query(SuppressionEntry).filter(
+        SuppressionEntry.id == suppression_id,
+        SuppressionEntry.tenant_id == current_user.tenant_id,
+    ).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Suppression entry not found")
+
+    db.delete(entry)
+    db.commit()
+    return {"detail": "Suppression entry removed"}

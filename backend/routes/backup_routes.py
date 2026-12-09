@@ -1,19 +1,41 @@
 import os
 import hmac
+import re
 import sqlite3
+import threading
+import uuid
 import zipfile
 import shutil
 import glob
 import requests
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, BackgroundTasks, Header
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, BackgroundTasks, Header, Request
 from fastapi.responses import FileResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from database import get_db, User, engine, GlobalSettings, DATABASE_URL, HISTORY_DATABASE_URL
+from database import (
+    get_db,
+    User,
+    engine,
+    GlobalSettings,
+    DATABASE_URL,
+    HISTORY_DATABASE_URL,
+    utcnow,
+    validate_backup_zip_file,
+)
 import auth
-from security_utils import is_safe_outbound_url, is_path_within
+from security_utils import (
+    is_safe_outbound_url,
+    is_path_within,
+    backup_export_rate_limiter,
+    safe_http_request,
+)
 
 router = APIRouter(prefix="/api/admin/backups", tags=["backups"])
+
+_BACKUP_LOCK = threading.Lock()
+_BACKUP_FILENAME_RE = re.compile(r"^polypress_backup_[A-Za-z0-9_-]+\.zip$")
+MAX_RESTORE_UPLOAD_BYTES = int(os.getenv("POLYPRESS_MAX_BACKUP_MB", "512")) * 1024 * 1024
 
 BASE_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
@@ -71,147 +93,33 @@ def push_backup_to_external(zip_path: str, url: str, auth_header: str = None):
         
         with open(zip_path, "rb") as f:
             files = {"file": (os.path.basename(zip_path), f, "application/zip")}
-            response = requests.post(url, files=files, headers=headers, timeout=300, allow_redirects=False)
+            response = safe_http_request(requests.post, url, files=files, headers=headers, timeout=300.0, allow_redirects=False)
             response.raise_for_status()
             print(f"Successfully pushed backup to external URL: {url}")
     except Exception as e:
         print(f"Failed to push backup to external URL: {e}")
 
-def perform_system_backup(db: Session, background_tasks: BackgroundTasks = None) -> str:
+
+def _build_backup_archive_locked(db: Session, background_tasks: BackgroundTasks = None) -> tuple[str, str]:
+    """Create a timestamped backup ZIP safely under _BACKUP_LOCK with unique temp DB files."""
     os.makedirs(BACKUP_DIR, exist_ok=True)
-    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    zip_filename = f"polypress_backup_{timestamp}.zip"
+    timestamp = utcnow().strftime("%Y%m%d_%H%M%S")
+    suffix = uuid.uuid4().hex[:6]
+    zip_filename = f"polypress_backup_{timestamp}_{suffix}.zip"
     zip_path = os.path.join(BACKUP_DIR, zip_filename)
-    
-    # Force SQLite to write all WAL frames back to the main database file first
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-    except Exception as e:
-        print(f"Warning: Failed to checkpoint main DB WAL: {e}")
-        
-    # 1. Copy active SQLite DB using online backup copy
-    temp_db = os.path.join(BACKUP_DIR, "temp_db_backup.db")
-    if os.path.exists(temp_db):
-        os.remove(temp_db)
-        
-    run_sqlite_backup(DB_PATH, temp_db)
-    
-    # History DB Checkpoint and Copy
-    temp_history_db = os.path.join(BACKUP_DIR, "temp_history_backup.db")
-    if os.path.exists(temp_history_db):
-        os.remove(temp_history_db)
-        
-    history_exists = os.path.exists(HISTORY_DB_PATH)
-    if history_exists:
-        try:
-            with sqlite3.connect(HISTORY_DB_PATH) as conn:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        except Exception as e:
-            print(f"Warning: Failed to checkpoint history DB WAL: {e}")
-        run_sqlite_backup(HISTORY_DB_PATH, temp_history_db)
-    
-    # 2. Package database and branding files
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        zipf.write(temp_db, "polypress.db")
-        if history_exists:
-            zipf.write(temp_history_db, "polypress_history.db")
-        if os.path.exists(BRANDING_DIR):
-            for root, dirs, files in os.walk(BRANDING_DIR):
-                for file in files:
-                    full_p = os.path.join(root, file)
-                    rel_p = os.path.relpath(full_p, os.path.dirname(BRANDING_DIR))
-                    zipf.write(full_p, rel_p)
-                    
-    if os.path.exists(temp_db):
-        os.remove(temp_db)
-    if os.path.exists(temp_history_db):
-        os.remove(temp_history_db)
-        
-    # Trigger external backup push if configured
-    settings = db.query(GlobalSettings).first()
-    if settings and settings.external_backup_url:
-        if background_tasks:
-            background_tasks.add_task(
-                push_backup_to_external, 
-                zip_path, 
-                settings.external_backup_url, 
-                settings.external_backup_auth_header
-            )
-        else:
-            try:
-                push_backup_to_external(zip_path, settings.external_backup_url, settings.external_backup_auth_header)
-            except Exception as push_err:
-                print(f"Background external backup push failed: {push_err}")
-                
-    # Purge older backups if retention limit reached
-    retention_count = 10
-    if settings and settings.backup_retention_count is not None:
-        retention_count = int(settings.backup_retention_count)
-        
-    if retention_count > 0:
-        backups = glob.glob(os.path.join(BACKUP_DIR, "polypress_backup_*.zip"))
-        backups.sort() # Sorts alphabetically (chronologically by timestamp)
-        if len(backups) > retention_count:
-            to_remove = backups[:-retention_count]
-            for b_file in to_remove:
-                try:
-                    os.remove(b_file)
-                except Exception as b_err:
-                    print(f"Warning: Failed to purge old backup file {b_file}: {b_err}")
-                    
-    # Update last backup timestamp
-    if settings:
-        settings.last_backup_at = datetime.utcnow()
-        db.commit()
-        
-    return zip_filename
 
-@router.post("/create")
-def create_backup(background_tasks: BackgroundTasks, current_user: User = Depends(auth.require_super_admin), db: Session = Depends(get_db)):
-    try:
-        zip_filename = perform_system_backup(db, background_tasks)
-        return {"detail": "Backup created successfully", "backups": get_backups_list()}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to create backup: {e}")
+    temp_db = os.path.join(BACKUP_DIR, f"temp_db_{suffix}.db")
+    temp_history_db = os.path.join(BACKUP_DIR, f"temp_history_{suffix}.db")
 
-@router.get("/export")
-def export_backup(
-    background_tasks: BackgroundTasks,
-    token: str = None, 
-    x_polypress_backup_token: str = Header(None), 
-    db: Session = Depends(get_db)
-):
-    settings = db.query(GlobalSettings).first()
-    configured_token = settings.backup_token if settings else None
-    
-    provided_token = token or x_polypress_backup_token
-    if not configured_token or not provided_token or not hmac.compare_digest(str(configured_token), str(provided_token)):
-        raise HTTPException(status_code=401, detail="Unauthorized backup token")
-        
     try:
-        os.makedirs(BACKUP_DIR, exist_ok=True)
-        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        zip_filename = f"polypress_backup_{timestamp}.zip"
-        zip_path = os.path.join(BACKUP_DIR, zip_filename)
-        
-        # Force SQLite to write all WAL frames back to the main database file first
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         except Exception as e:
             print(f"Warning: Failed to checkpoint main DB WAL: {e}")
-            
-        temp_db = os.path.join(BACKUP_DIR, "temp_db_backup.db")
-        if os.path.exists(temp_db):
-            os.remove(temp_db)
-            
+
         run_sqlite_backup(DB_PATH, temp_db)
-        
-        temp_history_db = os.path.join(BACKUP_DIR, "temp_history_backup.db")
-        if os.path.exists(temp_history_db):
-            os.remove(temp_history_db)
-            
+
         history_exists = os.path.exists(HISTORY_DB_PATH)
         if history_exists:
             try:
@@ -220,72 +128,165 @@ def export_backup(
             except Exception as e:
                 print(f"Warning: Failed to checkpoint history DB WAL: {e}")
             run_sqlite_backup(HISTORY_DB_PATH, temp_history_db)
-        
+
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
             zipf.write(temp_db, "polypress.db")
             if history_exists:
                 zipf.write(temp_history_db, "polypress_history.db")
             if os.path.exists(BRANDING_DIR):
-                for root, dirs, files in os.walk(BRANDING_DIR):
+                for root, _dirs, files in os.walk(BRANDING_DIR):
                     for file in files:
                         full_p = os.path.join(root, file)
                         rel_p = os.path.relpath(full_p, os.path.dirname(BRANDING_DIR))
                         zipf.write(full_p, rel_p)
-                        
-        if os.path.exists(temp_db):
-            os.remove(temp_db)
-        if os.path.exists(temp_history_db):
-            os.remove(temp_history_db)
-            
-        # Trigger external backup push if configured
-        if settings and settings.external_backup_url:
+    finally:
+        for tmp_p in (temp_db, temp_history_db):
+            if os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except Exception:
+                    pass
+
+    settings = db.query(GlobalSettings).first()
+    if settings and settings.external_backup_url:
+        if background_tasks:
             background_tasks.add_task(
-                push_backup_to_external, 
-                zip_path, 
-                settings.external_backup_url, 
-                settings.external_backup_auth_header
+                push_backup_to_external,
+                zip_path,
+                settings.external_backup_url,
+                settings.external_backup_auth_header,
             )
-            
+        else:
+            try:
+                push_backup_to_external(zip_path, settings.external_backup_url, settings.external_backup_auth_header)
+            except Exception as push_err:
+                print(f"Background external backup push failed: {push_err}")
+
+    retention_count = 10
+    if settings and settings.backup_retention_count is not None:
+        retention_count = int(settings.backup_retention_count)
+
+    if retention_count > 0:
+        backups = glob.glob(os.path.join(BACKUP_DIR, "polypress_backup_*.zip"))
+        backups.sort()
+        if len(backups) > retention_count:
+            for b_file in backups[:-retention_count]:
+                if os.path.realpath(b_file) == os.path.realpath(zip_path):
+                    continue
+                try:
+                    os.remove(b_file)
+                except Exception as b_err:
+                    print(f"Warning: Failed to purge old backup file {b_file}: {b_err}")
+
+    if settings:
+        settings.last_backup_at = utcnow()
+        db.commit()
+
+    return zip_filename, zip_path
+
+
+def perform_system_backup(db: Session, background_tasks: BackgroundTasks = None) -> str:
+    with _BACKUP_LOCK:
+        zip_filename, _zip_path = _build_backup_archive_locked(db, background_tasks=background_tasks)
+        return zip_filename
+
+@router.post("/create")
+def create_backup(background_tasks: BackgroundTasks, current_user: User = Depends(auth.require_super_admin), db: Session = Depends(get_db)):
+    try:
+        perform_system_backup(db, background_tasks)
+        return {"detail": "Backup created successfully", "backups": get_backups_list()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to create backup: {e}")
+
+@router.get("/export")
+def export_backup(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    token: str = None, 
+    x_polypress_backup_token: str = Header(None), 
+    db: Session = Depends(get_db)
+):
+    client_ip = request.client.host if request.client else "unknown"
+    if not backup_export_rate_limiter.check_and_record(f"backup_export:{client_ip}", 10, 300):
+        raise HTTPException(status_code=429, detail="Too many backup export requests. Please try again later.")
+
+    settings = db.query(GlobalSettings).first()
+    configured_token = settings.backup_token if settings else None
+    
+    provided_token = token or x_polypress_backup_token
+    if not configured_token or not provided_token or not hmac.compare_digest(str(configured_token), str(provided_token)):
+        raise HTTPException(status_code=401, detail="Unauthorized backup token")
+        
+    try:
+        with _BACKUP_LOCK:
+            zip_filename, zip_path = _build_backup_archive_locked(db, background_tasks=background_tasks)
         return FileResponse(zip_path, media_type="application/zip", filename=zip_filename)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to export backup: {e}")
 
+def _resolve_verified_backup_file(filename: str) -> str:
+    if not _BACKUP_FILENAME_RE.match(filename or ""):
+        raise HTTPException(status_code=400, detail="Invalid backup filename")
+    real_path = os.path.realpath(os.path.join(BACKUP_DIR, filename))
+    if not is_path_within(real_path, BACKUP_DIR):
+        raise HTTPException(status_code=403, detail="Access denied")
+    if not os.path.isfile(real_path):
+        raise HTTPException(status_code=404, detail="Backup file not found")
+    return real_path
+
 @router.get("/download/{filename}")
 def download_backup(filename: str, current_user: User = Depends(auth.require_super_admin)):
-    zip_path = os.path.join(BACKUP_DIR, filename)
-    real_path = os.path.realpath(zip_path)
-    if not is_path_within(real_path, BACKUP_DIR):
-         raise HTTPException(status_code=403, detail="Access denied")
-         
-    if not os.path.exists(real_path):
-        raise HTTPException(status_code=404, detail="Backup file not found")
-        
+    real_path = _resolve_verified_backup_file(filename)
     return FileResponse(real_path, media_type="application/zip", filename=os.path.basename(real_path))
 
 def restart_server():
     import time
-    import os
     import signal
     time.sleep(1.5)
     print("Out-of-band restore initiated. Stopping server process to apply backup...")
     os.kill(os.getpid(), signal.SIGTERM)
 
 @router.post("/restore")
-async def restore_backup(
+def restore_backup(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...), 
     current_user: User = Depends(auth.require_super_admin)
 ):
+    tmp_path = None
     try:
         os.makedirs(BACKUP_DIR, exist_ok=True)
+        tmp_path = os.path.join(BACKUP_DIR, f"restore_upload_{uuid.uuid4().hex}.zip")
+        total_bytes = 0
+        with open(tmp_path, "wb") as buffer:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_RESTORE_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Backup upload exceeds maximum allowed size")
+                buffer.write(chunk)
+
+        ok, err_msg, _summary = validate_backup_zip_file(tmp_path)
+        if not ok:
+            raise HTTPException(status_code=400, detail=f"Invalid backup archive: {err_msg}")
+
         restore_zip_path = os.path.join(BACKUP_DIR, "restore.zip")
-        with open(restore_zip_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-            
+        os.replace(tmp_path, restore_zip_path)
+        tmp_path = None
+
         background_tasks.add_task(restart_server)
         return {"detail": "System is restarting to apply the restore backup. This will take a moment."}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to initiate restore: {e}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
 @router.post("/restore-local")
 def restore_local_backup(
@@ -293,13 +294,10 @@ def restore_local_backup(
     filename: str, 
     current_user: User = Depends(auth.require_super_admin)
 ):
-    zip_path = os.path.join(BACKUP_DIR, filename)
-    real_path = os.path.realpath(zip_path)
-    if not is_path_within(real_path, BACKUP_DIR):
-         raise HTTPException(status_code=403, detail="Access denied")
-         
-    if not os.path.exists(real_path):
-        raise HTTPException(status_code=404, detail="Backup snapshot not found")
+    real_path = _resolve_verified_backup_file(filename)
+    ok, err_msg, _summary = validate_backup_zip_file(real_path)
+    if not ok:
+        raise HTTPException(status_code=400, detail=f"Invalid backup archive: {err_msg}")
         
     try:
         os.makedirs(BACKUP_DIR, exist_ok=True)
@@ -313,14 +311,8 @@ def restore_local_backup(
 
 @router.delete("/{filename}")
 def delete_backup(filename: str, current_user: User = Depends(auth.require_super_admin)):
-    zip_path = os.path.join(BACKUP_DIR, filename)
-    real_path = os.path.realpath(zip_path)
-    if not is_path_within(real_path, BACKUP_DIR):
-         raise HTTPException(status_code=403, detail="Access denied")
-         
-    if os.path.exists(real_path):
-        os.remove(real_path)
-        
+    real_path = _resolve_verified_backup_file(filename)
+    os.remove(real_path)
     return {"detail": "Backup file deleted", "backups": get_backups_list()}
 
 @router.get("/system-stats")
@@ -343,22 +335,40 @@ def get_system_stats(
                 except Exception:
                     pass
                     
-    from database import Tenant, Subscriber, SubscriberList, Campaign, User, QueueItem
+    from database import Tenant, Subscriber, SubscriberList, Campaign, User as UserModel, QueueItem
     tenants = db.query(Tenant).all()
-    tenant_stats = []
-    for t in tenants:
-        sub_count = db.query(Subscriber).join(SubscriberList).filter(SubscriberList.tenant_id == t.id).count()
-        list_count = db.query(SubscriberList).filter(SubscriberList.tenant_id == t.id).count()
-        campaign_count = db.query(Campaign).filter(Campaign.tenant_id == t.id).count()
-        user_count = db.query(User).filter(User.tenant_id == t.id).count()
-        tenant_stats.append({
+    sub_counts = dict(
+        db.query(SubscriberList.tenant_id, func.count(Subscriber.id))
+        .join(Subscriber, Subscriber.list_id == SubscriberList.id)
+        .group_by(SubscriberList.tenant_id)
+        .all()
+    )
+    list_counts = dict(
+        db.query(SubscriberList.tenant_id, func.count(SubscriberList.id))
+        .group_by(SubscriberList.tenant_id)
+        .all()
+    )
+    camp_counts = dict(
+        db.query(Campaign.tenant_id, func.count(Campaign.id))
+        .group_by(Campaign.tenant_id)
+        .all()
+    )
+    user_counts = dict(
+        db.query(UserModel.tenant_id, func.count(UserModel.id))
+        .group_by(UserModel.tenant_id)
+        .all()
+    )
+    tenant_stats = [
+        {
             "id": t.id,
             "name": t.name,
-            "subscribers": sub_count,
-            "lists": list_count,
-            "campaigns": campaign_count,
-            "users": user_count
-        })
+            "subscribers": int(sub_counts.get(t.id, 0)),
+            "lists": int(list_counts.get(t.id, 0)),
+            "campaigns": int(camp_counts.get(t.id, 0)),
+            "users": int(user_counts.get(t.id, 0)),
+        }
+        for t in tenants
+    ]
         
     # Calculate estimated max emails per hour based on global thread pool capacity and connection pooling
     global_settings = db.query(GlobalSettings).first()

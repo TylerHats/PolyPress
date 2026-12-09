@@ -1,24 +1,30 @@
 import os
 import re
 import json
+import html as html_lib
 import logging
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, HTMLResponse
+from sqlalchemy import event
 from acme_helper import active_challenges
 
-from database import init_db, SessionLocal, User, Tenant, GlobalSettings
+import database as db_mod
+from database import init_db, SessionLocal, User, Tenant, GlobalSettings, utcnow
 from auth import hash_password
-from sending_worker import process_queue
+from sending_worker import process_queue, shutdown_sending_worker
 from bounce_worker import bounce_worker_loop
 from update_worker import auto_update_worker_loop, get_installed_version_info
 from automation_worker import process_automation_states
 from analytics_service import get_bulk_campaign_metrics
 from location_helper import download_geoip_db, close_geoip_reader
+from webhook_dispatcher import webhook_worker_loop, shutdown_webhook_worker, reset_webhook_worker_state
+from engagement_service import shutdown_engagement_worker, reset_engagement_worker_state
 
 # Import routers
 from routes import auth_routes, tenant_routes, campaign_routes, list_routes, tracking_routes, embed_routes, ssl_routes, developer_routes, backup_routes, update_routes, user_routes, report_routes, automation_routes
@@ -72,7 +78,7 @@ def record_historical_metrics():
         global_ret = global_settings.history_retention_days if global_settings else 30
         
         # 1. Record Global Metrics
-        now = datetime.utcnow()
+        now = utcnow()
         latest_global = history_db.query(HistoricalMetric).filter(HistoricalMetric.tenant_id == None).order_by(HistoricalMetric.recorded_at.desc()).first()
         
         if not latest_global or (now - latest_global.recorded_at) >= timedelta(hours=global_freq):
@@ -156,41 +162,57 @@ async def lifespan(app: FastAPI):
     # Startup actions
     logger.info("Initializing Database...")
     init_db()
-    
-    logger.info("Seeding bootstrap data...")
-    seed_bootstrap_data()
 
-    # Warm offline GeoIP database without blocking server readiness
-    asyncio.create_task(asyncio.to_thread(download_geoip_db))
-    
-    logger.info("Launching background sending queue worker...")
-    sending_task = asyncio.create_task(process_queue())
-    
-    logger.info("Launching background IMAP bounce processing worker...")
-    bounce_task = asyncio.create_task(bounce_worker_loop())
-    
-    logger.info("Launching background auto-update worker...")
-    update_task = asyncio.create_task(auto_update_worker_loop())
-    
-    logger.info("Launching background historical metrics worker...")
-    metrics_task = asyncio.create_task(historical_metrics_worker_loop())
-    
-    logger.info("Launching background automation flow state processing worker...")
-    automation_task = asyncio.create_task(process_automation_states())
-    
+    worker_tasks = []
+    if db_mod.SCHEMA_MISMATCH:
+        logger.warning(
+            "Database schema mismatch active (DB v%s > Code v%s); skipping seeding and background workers until resolved.",
+            db_mod.DB_SCHEMA_VERSION,
+            db_mod.CURRENT_SCHEMA_VERSION,
+        )
+    else:
+        logger.info("Seeding bootstrap data...")
+        seed_bootstrap_data()
+
+        reset_engagement_worker_state()
+        reset_webhook_worker_state()
+
+        # Warm offline GeoIP database without blocking server readiness
+        worker_tasks.append(asyncio.create_task(asyncio.to_thread(download_geoip_db)))
+
+        logger.info("Launching background sending queue worker...")
+        worker_tasks.append(asyncio.create_task(process_queue()))
+
+        logger.info("Launching background IMAP bounce processing worker...")
+        worker_tasks.append(asyncio.create_task(bounce_worker_loop()))
+
+        logger.info("Launching background auto-update worker...")
+        worker_tasks.append(asyncio.create_task(auto_update_worker_loop()))
+
+        logger.info("Launching background historical metrics worker...")
+        worker_tasks.append(asyncio.create_task(historical_metrics_worker_loop()))
+
+        logger.info("Launching background automation flow state processing worker...")
+        worker_tasks.append(asyncio.create_task(process_automation_states()))
+
+        logger.info("Launching durable outbound webhook delivery worker...")
+        worker_tasks.append(asyncio.create_task(webhook_worker_loop()))
+
     yield
-    
-    # Shutdown actions
+
+    # Shutdown actions (stop sending worker & drain threads before closing downstream workers)
     logger.info("Shutting down background workers...")
-    sending_task.cancel()
-    bounce_task.cancel()
-    update_task.cancel()
-    metrics_task.cancel()
-    automation_task.cancel()
+    for task in worker_tasks:
+        task.cancel()
     try:
-        await asyncio.gather(sending_task, bounce_task, update_task, metrics_task, automation_task, return_exceptions=True)
+        if worker_tasks:
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
     except Exception as e:
         logger.warning(f"Error while cleaning background tasks: {e}")
+
+    await asyncio.to_thread(shutdown_sending_worker, True)
+    shutdown_engagement_worker()
+    shutdown_webhook_worker()
     close_geoip_reader()
     logger.info("Shutdown complete.")
 
@@ -205,8 +227,13 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 # CORS configuration (never pair wildcard origins with allow_credentials=True)
 _cors_env = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
 if _cors_env and _cors_env != "*":
-    _cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
-    _cors_credentials = True
+    _parsed_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
+    if not _parsed_origins or "*" in _parsed_origins:
+        _cors_origins = ["*"]
+        _cors_credentials = False
+    else:
+        _cors_origins = _parsed_origins
+        _cors_credentials = True
 else:
     _cors_origins = ["*"]
     _cors_credentials = False
@@ -248,6 +275,17 @@ async def static_cache_and_schema_guard(request: Request, call_next):
                 response.headers["Cache-Control"] = "public, max-age=604800, immutable"
             else:
                 response.headers["Cache-Control"] = "public, max-age=300"
+    # Baseline HTTP security headers
+    if "X-Content-Type-Options" not in response.headers:
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    if "Referrer-Policy" not in response.headers:
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if "X-Frame-Options" not in response.headers and not path.startswith("/api/embed/"):
+        response.headers["X-Frame-Options"] = "DENY"
+    if "Permissions-Policy" not in response.headers:
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.scheme == "https" and "Strict-Transport-Security" not in response.headers:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 # Include routers
@@ -293,44 +331,81 @@ def serve_acme_challenge(token: str):
         return Response(content=active_challenges[token], media_type="text/plain")
     raise HTTPException(status_code=404, detail="Challenge token not found")
 
+_index_cache_lock = threading.Lock()
+_cached_index_html = None
+_cached_index_mtime = None
+
+
+def invalidate_index_cache() -> None:
+    """Clear the cached rendered SPA index.html (call after GlobalSettings branding updates)."""
+    global _cached_index_html, _cached_index_mtime
+    with _index_cache_lock:
+        _cached_index_html = None
+        _cached_index_mtime = None
+
+
+@event.listens_for(GlobalSettings, "after_insert")
+@event.listens_for(GlobalSettings, "after_update")
+def _on_global_settings_changed(mapper, connection, target):
+    invalidate_index_cache()
+
+
 def get_index_html_response() -> HTMLResponse:
+    global _cached_index_html, _cached_index_mtime
     index_file = os.path.join(static_path, "index.html")
     if os.path.exists(index_file):
         try:
-            with open(index_file, "r", encoding="utf-8") as f:
-                html = f.read()
-            
-            # Query custom app name and logo from global settings
-            app_name = "PolyPress"
-            app_logo = "/branding/logo.png"
-            db = SessionLocal()
-            try:
-                settings = db.query(GlobalSettings).first()
-                if settings and settings.app_name:
-                    app_name = settings.app_name
-                if settings and settings.app_logo:
-                    app_logo = settings.app_logo
-            except Exception:
-                pass
-            finally:
-                db.close()
-                
-            # Replace scripts and links to force cache busting (including hardcoded ?v=... suffixes)
-            html = html.replace('{{APP_NAME}}', app_name)
-            html = html.replace('{{APP_LOGO}}', app_logo)
-            html = re.sub(
-                r'href="/static/style\.css(?:\?v=[^"]*)?"',
-                f'href="/static/style.css?v={APP_VERSION}"',
-                html,
-            )
-            html = re.sub(
-                r'src="/static/app\.js(?:\?v=[^"]*)?"',
-                f'src="/static/app.js?v={APP_VERSION}"',
-                html,
-            )
-            version_script = f"<script>window.POLYPRESS_VERSION = {json.dumps(APP_VERSION)};</script>"
-            if "</head>" in html:
-                html = html.replace("</head>", f"    {version_script}\n</head>", 1)
+            current_mtime = os.path.getmtime(index_file)
+            with _index_cache_lock:
+                if _cached_index_html is not None and _cached_index_mtime == current_mtime:
+                    html = _cached_index_html
+                else:
+                    html = None
+            if html is None:
+                with open(index_file, "r", encoding="utf-8") as f:
+                    raw_html = f.read()
+
+                # Query custom app name and logo from global settings
+                app_name = "PolyPress"
+                app_logo = "/branding/logo.png"
+                db = SessionLocal()
+                try:
+                    settings = db.query(GlobalSettings).first()
+                    if settings and settings.app_name:
+                        app_name = settings.app_name
+                    if settings and settings.app_logo:
+                        app_logo = settings.app_logo
+                except Exception:
+                    pass
+                finally:
+                    db.close()
+
+                # Replace scripts and links to force cache busting (including hardcoded ?v=... suffixes)
+                safe_app_name = html_lib.escape(app_name or "PolyPress", quote=True)
+                logo_clean = (app_logo or "/branding/logo.png").strip()
+                if not (logo_clean.startswith("/") and not logo_clean.startswith("//")) and not logo_clean.lower().startswith(("http://", "https://")):
+                    logo_clean = "/branding/logo.png"
+                safe_app_logo = html_lib.escape(logo_clean, quote=True)
+                html = raw_html.replace('{{APP_NAME}}', safe_app_name)
+                html = html.replace('{{APP_LOGO}}', safe_app_logo)
+                html = re.sub(
+                    r'href="/static/style\.css(?:\?v=[^"]*)?"',
+                    f'href="/static/style.css?v={APP_VERSION}"',
+                    html,
+                )
+                html = re.sub(
+                    r'src="/static/app\.js(?:\?v=[^"]*)?"',
+                    f'src="/static/app.js?v={APP_VERSION}"',
+                    html,
+                )
+                version_script = f"<script>window.POLYPRESS_VERSION = {json.dumps(APP_VERSION)};</script>"
+                if "</head>" in html:
+                    html = html.replace("</head>", f"    {version_script}\n</head>", 1)
+
+                with _index_cache_lock:
+                    _cached_index_html = html
+                    _cached_index_mtime = current_mtime
+
             return HTMLResponse(
                 content=html,
                 headers={

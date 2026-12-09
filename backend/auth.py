@@ -1,49 +1,99 @@
 import os
+import re
 import hmac
 import hashlib
+import logging
 import secrets
 import base64
 import struct
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Optional
 import jwt
-from fastapi import Depends, HTTPException, status, Security, Request, Query
+from fastapi import Depends, HTTPException, status, Security, Request, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from database import get_db, User, GlobalSettings, Tenant, DATABASE_URL, BASE_DIR
+from sqlalchemy.orm.attributes import flag_modified
+from database import get_db, User, GlobalSettings, Tenant, DATABASE_URL, BASE_DIR, utcnow
+
+_logger = logging.getLogger("polypress.auth")
 
 
 def _load_or_create_secret_key() -> str:
     env_key = os.getenv("JWT_SECRET_KEY")
     if env_key:
+        if len(env_key) < 32:
+            _logger.warning("JWT_SECRET_KEY is shorter than 32 characters; consider using a 64-char hex secret.")
         return env_key
     if DATABASE_URL.startswith("sqlite:///") and ":memory:" not in DATABASE_URL:
         db_dir = os.path.dirname(os.path.realpath(DATABASE_URL.replace("sqlite:///", "", 1)))
     else:
         db_dir = os.path.realpath(BASE_DIR)
     secret_file = os.path.join(db_dir, ".polypress_secret")
+    if os.path.exists(secret_file):
+        with open(secret_file, "r", encoding="utf-8") as f:
+            stored = f.read().strip()
+        if len(stored) >= 32:
+            return stored
+    os.makedirs(db_dir, exist_ok=True)
+    new_key = secrets.token_hex(32)
     try:
-        if os.path.exists(secret_file):
-            with open(secret_file, "r", encoding="utf-8") as f:
-                stored = f.read().strip()
-            if len(stored) >= 32:
-                return stored
-        os.makedirs(db_dir, exist_ok=True)
-        new_key = secrets.token_hex(32)
-        fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(new_key)
-        return new_key
+        fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        with open(secret_file, "r", encoding="utf-8") as f:
+            stored = f.read().strip()
+        if len(stored) >= 32:
+            return stored
+        raise RuntimeError(f"Secret key file '{secret_file}' is invalid or too short.")
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
-        return secrets.token_hex(32)
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        raise
+    with f:
+        f.write(new_key)
+    return new_key
+
+
+def hash_reset_token(raw_token: str) -> str:
+    """Hash a password reset token before persisting or comparing against SQLite."""
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
 
 
 SECRET_KEY = _load_or_create_secret_key()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 # 24 hours
+SESSION_COOKIE_NAME = "polypress_session"
 
 security = HTTPBearer(auto_error=False)
+
+
+def set_auth_cookie(response: Response, token: str, request: Request) -> None:
+    """Attach the session JWT as an HttpOnly SameSite=Lax cookie invisible to JavaScript."""
+    is_https = request.url.scheme == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
+
+
+def clear_auth_cookie(response: Response) -> None:
+    """Clear the HttpOnly session cookie."""
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+    )
 
 
 def sign_url_token(payload_str: str) -> str:
@@ -61,6 +111,76 @@ def verify_url_token(payload_str: str, sig: Optional[str]) -> bool:
         return False
     expected = sign_url_token(payload_str)
     return hmac.compare_digest(expected, str(sig).strip())
+
+
+_VERP_RE = re.compile(r'(?:^|[<\s:,;+="\(\[])pp-(\d+)-(\d+)-(\d+)-(\d+)-([0-9a-fA-F]{16})(?=@)', re.IGNORECASE)
+
+
+def sign_bounce_token(tenant_id: int, campaign_id: int, subscriber_id: int, queue_item_id: int) -> str:
+    """Compute a 16-hex-char HMAC-SHA256 bounce correlation token for VERP and X-PolyPress-Bounce-Sig."""
+    payload = f"verp:{int(tenant_id)}:{int(campaign_id)}:{int(subscriber_id)}:{int(queue_item_id)}"
+    return hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def verify_bounce_token(
+    tenant_id: int,
+    campaign_id: int,
+    subscriber_id: int,
+    queue_item_id: int,
+    sig: Optional[str],
+) -> bool:
+    """Constant-time verification of a VERP or X-PolyPress-Bounce-Sig HMAC token."""
+    if not sig:
+        return False
+    expected = sign_bounce_token(tenant_id, campaign_id, subscriber_id, queue_item_id)
+    return hmac.compare_digest(expected, str(sig).strip().lower())
+
+
+def build_verp_return_path(
+    bounce_email: str,
+    tenant_id: int,
+    campaign_id: int,
+    subscriber_id: int,
+    queue_item_id: int,
+) -> str:
+    """Construct an HMAC-signed VERP envelope Return-Path address from the tenant's bounce mailbox."""
+    raw = (bounce_email or "").strip()
+    if "@" not in raw:
+        return raw
+    local, domain = raw.rsplit("@", 1)
+    base_local = local.split("+", 1)[0]
+    sig = sign_bounce_token(tenant_id, campaign_id, subscriber_id, queue_item_id)
+    verp_tag = f"pp-{int(tenant_id)}-{int(campaign_id)}-{int(subscriber_id)}-{int(queue_item_id)}-{sig}"
+    combined_local = f"{base_local}+{verp_tag}" if base_local else verp_tag
+    if len(combined_local) > 64:
+        return raw
+    return f"{combined_local}@{domain}"
+
+
+def parse_and_verify_verp_address(raw_text: str, expected_tenant_id: Optional[int] = None) -> Optional[dict]:
+    """Locate and cryptographically verify an HMAC-signed VERP address in headers or DSN text."""
+    if not raw_text:
+        return None
+    for match in _VERP_RE.finditer(raw_text):
+        t_id = int(match.group(1))
+        c_id = int(match.group(2))
+        s_id = int(match.group(3))
+        q_id = int(match.group(4))
+        sig = match.group(5)
+        if expected_tenant_id is not None and t_id != int(expected_tenant_id):
+            continue
+        if verify_bounce_token(t_id, c_id, s_id, q_id, sig):
+            return {
+                "tenant_id": t_id,
+                "campaign_id": c_id,
+                "subscriber_id": s_id,
+                "queue_item_id": q_id,
+            }
+    return None
 
 
 def hash_password(password: str) -> str:
@@ -90,12 +210,18 @@ def verify_password(password: str, hashed: str) -> bool:
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None, purpose: str = "access"):
     to_encode = data.copy()
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = utcnow() + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        expire = utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "purpose": purpose})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
+
+
+def create_user_access_token(user: User, expires_delta: Optional[timedelta] = None) -> str:
+    """Issue an access JWT bound to the user's current token_version for instant revocation support."""
+    tv = int(getattr(user, "token_version", 1) or 1)
+    return create_access_token({"sub": user.email, "tv": tv}, expires_delta=expires_delta, purpose="access")
 
 
 def create_totp_challenge_token(email: str) -> str:
@@ -118,16 +244,26 @@ def verify_totp_challenge_token(token: str) -> Optional[str]:
 
 def _resolve_authenticated_user(
     request: Request,
-    token: Optional[str],
     credentials: Optional[HTTPAuthorizationCredentials],
     db: Session,
     allow_pending: bool = False,
 ) -> User:
     jwt_token = None
+    auth_via_cookie = False
     if credentials and credentials.credentials:
         jwt_token = credentials.credentials
-    elif token:
-        jwt_token = token
+    else:
+        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+        if cookie_token:
+            jwt_token = cookie_token
+            auth_via_cookie = True
+
+    if auth_via_cookie and request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+        if request.headers.get("X-Requested-With") != "PolyPress-SPA":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF verification header missing"
+            )
         
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -147,8 +283,19 @@ def _resolve_authenticated_user(
     except jwt.PyJWTError:
         raise credentials_exception
         
-    user = db.query(User).filter(User.email == email, User.is_active == True).first()
+    user = db.query(User).filter(func.lower(User.email) == email.strip().lower(), User.is_active == True).first()
     if user is None:
+        raise credentials_exception
+
+    token_tv = payload.get("tv")
+    user_tv = int(getattr(user, "token_version", 1) or 1)
+    if token_tv is not None:
+        try:
+            if int(token_tv) != user_tv:
+                raise credentials_exception
+        except (TypeError, ValueError):
+            raise credentials_exception
+    elif user_tv > 1:
         raise credentials_exception
 
     if not allow_pending and user.role == "pending":
@@ -193,20 +340,18 @@ def _resolve_authenticated_user(
 
 def get_authenticated_user(
     request: Request,
-    token: Optional[str] = Query(None),
     credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
     db: Session = Depends(get_db)
 ) -> User:
-    return _resolve_authenticated_user(request, token, credentials, db, allow_pending=True)
+    return _resolve_authenticated_user(request, credentials, db, allow_pending=True)
 
 
 def get_current_user(
     request: Request,
-    token: Optional[str] = Query(None),
     credentials: Optional[HTTPAuthorizationCredentials] = Security(security),
     db: Session = Depends(get_db)
 ) -> User:
-    return _resolve_authenticated_user(request, token, credentials, db, allow_pending=False)
+    return _resolve_authenticated_user(request, credentials, db, allow_pending=False)
 
 def require_role(roles: list):
     def dependency(current_user: User = Depends(get_current_user)):
@@ -261,13 +406,19 @@ def process_oidc_user(db: Session, email: str, name: str, userinfo: dict = None)
                 detail=f"Access denied for domain: @{domain}. Domain not in OIDC whitelist."
             )
             
-    # Check if user already exists
-    user = db.query(User).filter(User.email == email).first()
+    # Normalize email and check if user already exists (case-insensitive)
+    norm_email = email.strip().lower()
+    user = db.query(User).filter(func.lower(User.email) == norm_email).first()
     if user:
         if user.auth_type == "local":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="This account is configured for local credentials authentication only."
+            )
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your account has been deactivated by an administrator."
             )
         # Sync role and allowed_tenants on subsequent login
         if userinfo:
@@ -289,20 +440,24 @@ def process_oidc_user(db: Session, email: str, name: str, userinfo: dict = None)
                 user.role = "tenant_admin"
             elif tu_val in claim_vals:
                 user.role = "tenant_user"
+            elif role_claim in userinfo:
+                user.role = "tenant_user"
                 
             tenant_claim = settings.oidc_tenant_claim or "tenant"
             tenant_val = userinfo.get(tenant_claim)
-            if tenant_val:
+            if tenant_val is not None:
                 tenant_vals = tenant_val if isinstance(tenant_val, list) else [tenant_val]
                 sync_allowed = []
                 primary_t = None
                 for t_val in tenant_vals:
                     t_val_str = str(t_val).strip()
+                    if not t_val_str:
+                        continue
                     t_obj = None
                     if t_val_str.isdigit():
                         t_obj = db.query(Tenant).filter(Tenant.id == int(t_val_str)).first()
                     else:
-                        t_obj = db.query(Tenant).filter(Tenant.name.ilike(t_val_str)).first()
+                        t_obj = db.query(Tenant).filter(func.lower(Tenant.name) == t_val_str.lower()).first()
                     if t_obj:
                         if not primary_t:
                             primary_t = t_obj
@@ -312,6 +467,7 @@ def process_oidc_user(db: Session, email: str, name: str, userinfo: dict = None)
                     user.tenant_id = primary_t.id
                 if sync_allowed:
                     user.allowed_tenants = sync_allowed
+                    flag_modified(user, "allowed_tenants")
         db.commit()
         return user
         
@@ -326,11 +482,13 @@ def process_oidc_user(db: Session, email: str, name: str, userinfo: dict = None)
             tenant_vals = tenant_val if isinstance(tenant_val, list) else [tenant_val]
             for t_val in tenant_vals:
                 t_val_str = str(t_val).strip()
+                if not t_val_str:
+                    continue
                 t_obj = None
                 if t_val_str.isdigit():
                     t_obj = db.query(Tenant).filter(Tenant.id == int(t_val_str)).first()
                 else:
-                    t_obj = db.query(Tenant).filter(Tenant.name.ilike(t_val_str)).first()
+                    t_obj = db.query(Tenant).filter(func.lower(Tenant.name) == t_val_str.lower()).first()
                 if t_obj:
                     if not tenant:
                         tenant = t_obj
@@ -339,7 +497,7 @@ def process_oidc_user(db: Session, email: str, name: str, userinfo: dict = None)
                         
     if not tenant:
         tenant_name = domain.capitalize()
-        tenant = db.query(Tenant).filter(Tenant.name == tenant_name).first()
+        tenant = db.query(Tenant).filter(func.lower(Tenant.name) == tenant_name.lower()).first()
         if not tenant and settings.auto_create_tenants:
             tenant = Tenant(name=tenant_name)
             db.add(tenant)
@@ -391,7 +549,7 @@ def process_oidc_user(db: Session, email: str, name: str, userinfo: dict = None)
     return new_user
 
 def generate_totp_secret() -> str:
-    random_bytes = secrets.token_bytes(10)
+    random_bytes = secrets.token_bytes(20)
     return base64.b32encode(random_bytes).decode('utf-8').rstrip('=')
 
 def verify_totp_with_step(secret: str, code: str, window: int = 1) -> Optional[int]:

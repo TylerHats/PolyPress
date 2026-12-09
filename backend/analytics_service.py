@@ -58,24 +58,30 @@ def get_campaign_real_clicks(db: Session, campaign_id: int) -> tuple[int, int, l
         TrackingLog.link_url != None,
         TrackingLog.link_url != "",
     )
-    rows = db.query(TrackingLog.link_url, TrackingLog.subscriber_id).filter(base_filt).all()
+    rows = (
+        db.query(TrackingLog.link_url, TrackingLog.subscriber_id, func.count(TrackingLog.id))
+        .filter(base_filt)
+        .group_by(TrackingLog.link_url, TrackingLog.subscriber_id)
+        .all()
+    )
 
     grouped: dict[str, dict] = {}
     all_unique_subs: set[int] = set()
     total_clicks = 0
 
-    for raw_url, sub_id in rows:
+    for raw_url, sub_id, cnt in rows:
         if not raw_url:
             continue
         norm_key = normalize_tracking_url(raw_url)
         if not norm_key:
             continue
+        click_cnt = int(cnt or 0)
         entry = grouped.get(norm_key)
         if entry is None:
             entry = {"link": raw_url.strip(), "clicks": 0, "_subs": set()}
             grouped[norm_key] = entry
-        entry["clicks"] += 1
-        total_clicks += 1
+        entry["clicks"] += click_cnt
+        total_clicks += click_cnt
         if sub_id is not None:
             entry["_subs"].add(sub_id)
             all_unique_subs.add(sub_id)
@@ -230,8 +236,9 @@ def get_bulk_campaign_metrics(db: Session, campaign_ids: list[int]) -> dict[int,
 
 def reconcile_campaign_counts_bulk(db: Session, campaigns: list[Campaign]) -> dict[int, dict]:
     """
-    Reconcile Campaign summary counters against unified TrackingLog and QueueItem metrics.
-    Commits only if any stored counter changed. Returns the bulk metrics map.
+    Reconcile Campaign summary counters against unified TrackingLog and QueueItem metrics
+    using non-clobbering SQL column updates so concurrent worker status/counter updates
+    are never overwritten.
     """
     if not campaigns:
         return {}
@@ -242,19 +249,37 @@ def reconcile_campaign_counts_bulk(db: Session, campaigns: list[Campaign]) -> di
         m = metrics.get(c.id, {})
         if c.status in ["sending", "flushing", "completed", "paused"]:
             if m.get("sent", 0) > (c.sent_count or 0):
-                c.sent_count = m["sent"]
-                changed = True
+                updated_sent = (
+                    db.query(Campaign)
+                    .filter(Campaign.id == c.id, func.coalesce(Campaign.sent_count, 0) < m["sent"])
+                    .update({Campaign.sent_count: m["sent"]}, synchronize_session=False)
+                )
+                if updated_sent:
+                    c.sent_count = m["sent"]
+                    changed = True
             if m.get("failed", 0) > (c.failed_count or 0):
-                c.failed_count = m["failed"]
-                changed = True
+                updated_failed = (
+                    db.query(Campaign)
+                    .filter(Campaign.id == c.id, func.coalesce(Campaign.failed_count, 0) < m["failed"])
+                    .update({Campaign.failed_count: m["failed"]}, synchronize_session=False)
+                )
+                if updated_failed:
+                    c.failed_count = m["failed"]
+                    changed = True
 
         real_opens = m.get("opens", 0)
         real_clicks = m.get("clicks", 0)
+        engagement_updates = {}
         if (c.open_count or 0) != real_opens:
+            engagement_updates[Campaign.open_count] = real_opens
             c.open_count = real_opens
-            changed = True
         if (c.click_count or 0) != real_clicks:
+            engagement_updates[Campaign.click_count] = real_clicks
             c.click_count = real_clicks
+        if engagement_updates:
+            db.query(Campaign).filter(Campaign.id == c.id).update(
+                engagement_updates, synchronize_session=False
+            )
             changed = True
 
     if changed:

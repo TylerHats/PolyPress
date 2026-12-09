@@ -260,6 +260,11 @@
                                          <div class="toggle-switch" @click="tenant.imap_delete_processed = !tenant.imap_delete_processed"></div>
                                          <span>Permanently Delete Processed Emails (Otherwise mark as read)</span>
                                      </div>
+                                     <div class="toggle-field" style="margin-top: -5px;">
+                                         <input type="checkbox" x-model="tenant.verp_enabled" style="display:none;">
+                                         <div class="toggle-switch" @click="tenant.verp_enabled = !tenant.verp_enabled"></div>
+                                         <span>HMAC-Signed VERP Return-Path (Stops forged IMAP bounce reports)</span>
+                                     </div>
 
                                      <!-- Test IMAP connection -->
                                      <div style="border-top: 1px dashed var(--border-glass); padding-top: 15px; margin-top: 5px; display: flex; justify-content: flex-end;">
@@ -430,7 +435,7 @@
                                     <div style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 1px solid var(--border-glass); padding-bottom: 12px;">
                                         <div>
                                             <div style="font-weight: 600; font-size:14px;">6. IP Blacklist Status</div>
-                                            <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">Checks if sending IP is listed on major spam blocklists (Spamhaus, Spamcop, SORBS).</div>
+                                            <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;">Checks if sending IP is listed on major spam blocklists (Spamhaus, Spamcop).</div>
                                             <div style="font-size: 11px; font-family: monospace; color: var(--text-muted); margin-top: 4px;">Should be clean (not listed)</div>
                                         </div>
                                         <div style="text-align: right;">
@@ -735,8 +740,130 @@
                                         </tbody>
                                     </table>
                                 </div>
+
+                                <!-- Recent Outbound Webhook Deliveries -->
+                                <div style="margin-top: 20px; border-top: 1px dashed var(--border-glass); padding-top: 15px;">
+                                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                                        <h4 style="font-size: 13px; margin: 0; color: var(--text-secondary);">Recent Webhook Deliveries (Retries & Status)</h4>
+                                        <button @click="fetchWebhookDeliveries()" class="btn btn-secondary btn-sm" style="padding: 2px 8px; font-size: 10px;">Refresh</button>
+                                    </div>
+                                    <div class="table-container" style="max-height: 200px; overflow-y: auto;">
+                                        <table class="data-table" style="font-size: 11px;">
+                                            <thead>
+                                                <tr>
+                                                    <th>Event</th>
+                                                    <th>Status</th>
+                                                    <th>Attempts</th>
+                                                    <th>Last Code / Error</th>
+                                                    <th>Action</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <template x-if="webhookDeliveries.length === 0">
+                                                    <tr>
+                                                        <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 12px;">No recent webhook deliveries.</td>
+                                                    </tr>
+                                                </template>
+                                                <template x-for="del in webhookDeliveries" :key="del.delivery_id">
+                                                    <tr>
+                                                        <td x-text="del.event_type"></td>
+                                                        <td>
+                                                            <span class="badge" :class="del.status === 'delivered' ? 'badge-success' : (del.status === 'dead' ? 'badge-danger' : 'badge-warning')" x-text="del.status"></span>
+                                                        </td>
+                                                        <td x-text="del.attempts + '/' + del.max_attempts"></td>
+                                                        <td style="max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" :title="del.last_error || ('HTTP ' + (del.last_status_code || '-'))" x-text="del.last_error || (del.last_status_code ? ('HTTP ' + del.last_status_code) : '-')"></td>
+                                                        <td>
+                                                            <button x-show="del.status === 'dead' || del.status === 'pending'" @click="retryWebhookDelivery(del.delivery_id)" class="btn btn-secondary btn-sm" style="padding: 2px 6px; font-size: 10px;">Retry</button>
+                                                        </td>
+                                                    </tr>
+                                                </template>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
                             </div>
                             
+                        </div>
+                    </div>
+
+                    <!-- Tenant-Wide Global Suppression List -->
+                    <div class="card" style="margin-top: 30px;">
+                        <div class="page-header" style="margin-bottom: 15px;">
+                            <div>
+                                <h2 style="font-size: 18px; margin-bottom: 5px; display: flex; align-items: center; gap: 10px;">
+                                    <i data-lucide="shield-off" style="color: var(--color-danger);"></i>
+                                    Global Suppression List
+                                </h2>
+                                <p style="font-size: 13px; color: var(--text-secondary);">
+                                    Hard bounces, spam complaints, unsubscribes, and manually blocked addresses are suppressed across all lists in this workspace (<span x-text="suppressionsTotal"></span> total).
+                                </p>
+                            </div>
+                        </div>
+
+                        <div style="display: grid; grid-template-columns: 2fr 1fr 2fr auto; gap: 10px; margin-bottom: 15px; align-items: end;">
+                            <div class="field" style="margin: 0;">
+                                <label style="font-size: 11px;">Add Email to Suppression List</label>
+                                <input type="email" x-model="newSuppression.email" placeholder="blocked@domain.com" style="height: 34px; font-size: 12px;">
+                            </div>
+                            <div class="field" style="margin: 0;">
+                                <label style="font-size: 11px;">Reason</label>
+                                <select x-model="newSuppression.reason" style="height: 34px; font-size: 12px;">
+                                    <option value="manual">Manual Block</option>
+                                    <option value="unsubscribe">Unsubscribe</option>
+                                    <option value="hard_bounce">Hard Bounce</option>
+                                    <option value="complaint">Spam Complaint</option>
+                                </select>
+                            </div>
+                            <div class="field" style="margin: 0;">
+                                <label style="font-size: 11px;">Notes / Details</label>
+                                <input type="text" x-model="newSuppression.details" placeholder="Optional reason" style="height: 34px; font-size: 12px;">
+                            </div>
+                            <button @click="addSuppressionEntry()" class="btn btn-danger btn-sm" style="height: 34px; white-space: nowrap;">+ Suppress</button>
+                        </div>
+
+                        <div style="display: flex; gap: 10px; margin-bottom: 12px;">
+                            <input type="text" x-model="suppressionSearch" @input.debounce.300ms="fetchSuppressions()" placeholder="Search suppressed email..." style="max-width: 260px; height: 32px; font-size: 12px;">
+                            <select x-model="suppressionReasonFilter" @change="fetchSuppressions()" style="max-width: 180px; height: 32px; font-size: 12px;">
+                                <option value="">All Reasons</option>
+                                <option value="hard_bounce">Hard Bounce</option>
+                                <option value="complaint">Complaint</option>
+                                <option value="unsubscribe">Unsubscribe</option>
+                                <option value="manual">Manual</option>
+                            </select>
+                        </div>
+
+                        <div class="table-container" style="max-height: 280px; overflow-y: auto;">
+                            <table class="data-table" style="font-size: 12px;">
+                                <thead>
+                                    <tr>
+                                        <th>Email Address</th>
+                                        <th>Reason</th>
+                                        <th>Source</th>
+                                        <th>Details</th>
+                                        <th>Suppressed At</th>
+                                        <th>Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <template x-if="suppressions.length === 0">
+                                        <tr>
+                                            <td colspan="6" style="text-align: center; color: var(--text-muted); padding: 20px;">No suppressed addresses found.</td>
+                                        </tr>
+                                    </template>
+                                    <template x-for="sup in suppressions" :key="sup.id">
+                                        <tr>
+                                            <td style="font-weight: 600;" x-text="sup.email"></td>
+                                            <td><span class="badge" :class="sup.reason === 'complaint' || sup.reason === 'hard_bounce' ? 'badge-danger' : 'badge-warning'" x-text="sup.reason"></span></td>
+                                            <td x-text="sup.source || '-'"></td>
+                                            <td style="max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" :title="sup.details || ''" x-text="sup.details || '-'"></td>
+                                            <td x-text="formatDateTime(sup.created_at)"></td>
+                                            <td>
+                                                <button @click="deleteSuppressionEntry(sup.id)" class="btn btn-secondary btn-sm" style="padding: 2px 8px; font-size: 11px;">Remove</button>
+                                            </td>
+                                        </tr>
+                                    </template>
+                                </tbody>
+                            </table>
                         </div>
                     </div>
                 </div>
@@ -773,4 +900,5 @@
                             </div>
                         </div>
                     </div>
+                </div>
                 </div>

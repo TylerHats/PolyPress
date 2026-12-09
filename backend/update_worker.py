@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import signal
 import subprocess
@@ -19,6 +20,16 @@ VERSION_FILE = os.path.join(BASE_DIR, "VERSION")
 _UPDATE_CACHE_LOCK = threading.Lock()
 _UPDATE_STATUS_CACHE = {}  # channel -> (ts, payload_dict)
 UPDATE_CACHE_TTL_SECONDS = 600.0
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _is_safe_git_ref(ref: str) -> bool:
+    if not ref or not isinstance(ref, str):
+        return False
+    val = ref.strip()
+    if not val or val.startswith("-") or ".." in val or val.endswith("/"):
+        return False
+    return bool(_SAFE_GIT_REF_RE.match(val))
 
 
 def is_running_in_docker() -> bool:
@@ -53,12 +64,13 @@ def read_baked_version() -> str:
     return ""
 
 
-def run_git_command(args, cwd=BASE_DIR):
+def run_git_command(args, cwd=BASE_DIR, timeout=None):
     if not os.path.exists(os.path.join(cwd, ".git")):
         return None
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = "true"
+    effective_timeout = timeout or (120 if args and args[0] in ("fetch", "pull") else 30)
     try:
         res = subprocess.run(
             ["git"] + args,
@@ -66,9 +78,13 @@ def run_git_command(args, cwd=BASE_DIR):
             capture_output=True,
             text=True,
             check=True,
+            timeout=effective_timeout,
             env=env
         )
         return res.stdout.strip()
+    except subprocess.TimeoutExpired:
+        logger.error(f"Git command 'git {' '.join(args)}' timed out after {effective_timeout}s")
+        return None
     except subprocess.CalledProcessError as e:
         logger.error(f"Git command 'git {' '.join(args)}' failed: {e.stderr}")
         return None
@@ -180,10 +196,12 @@ def check_for_updates_internal(channel: str, fetch_remote: bool = True):
     if not is_docker and has_git:
         if fetch_remote:
             run_git_command(["fetch", "origin", "--tags", "--force"])
-        latest_main_commit = run_git_command(["rev-parse", "--short", f"origin/{branch}"]) or ""
+        safe_branch = branch if _is_safe_git_ref(branch) else "main"
+        latest_main_commit = run_git_command(["rev-parse", "--short", f"origin/{safe_branch}"]) or ""
         if not latest_tag:
-            latest_tag = run_git_command(["describe", "--tags", "--abbrev=0", f"origin/{branch}"]) or current_tag
-            latest_commit_sha = run_git_command(["rev-parse", "--short", latest_tag]) or ""
+            latest_tag = run_git_command(["describe", "--tags", "--abbrev=0", f"origin/{safe_branch}"]) or current_tag
+            if _is_safe_git_ref(latest_tag):
+                latest_commit_sha = run_git_command(["rev-parse", "--short", latest_tag]) or ""
 
     latest_semver = parse_semver(latest_tag) if latest_tag else current_semver
 
@@ -193,24 +211,26 @@ def check_for_updates_internal(channel: str, fetch_remote: bool = True):
 
     # Check if local HEAD is equal to or ahead of the remote release tag/commit
     is_ahead_or_equal = False
-    if latest_tag:
+    if latest_tag and _is_safe_git_ref(latest_tag):
         try:
             res = subprocess.run(
                 ["git", "merge-base", "--is-ancestor", latest_tag, "HEAD"],
                 cwd=BASE_DIR,
-                capture_output=True
+                capture_output=True,
+                timeout=15,
             )
             if res.returncode == 0:
                 is_ahead_or_equal = True
         except Exception:
             pass
             
-    if not is_ahead_or_equal and latest_commit_sha:
+    if not is_ahead_or_equal and latest_commit_sha and _is_safe_git_ref(latest_commit_sha):
         try:
             res = subprocess.run(
                 ["git", "merge-base", "--is-ancestor", latest_commit_sha, "HEAD"],
                 cwd=BASE_DIR,
-                capture_output=True
+                capture_output=True,
+                timeout=15,
             )
             if res.returncode == 0:
                 is_ahead_or_equal = True
@@ -269,27 +289,38 @@ def run_update_process(channel: str, target: str = None):
         return False
 
     try:
-        # Stash local uncommitted changes
+        # Stash local uncommitted changes safely
         run_git_command(["stash"])
-        
+
         if target:
-            run_git_command(["fetch", "origin", "--tags", "--force"])
-            run_git_command(["checkout", f"tags/{target}"])
+            if not _is_safe_git_ref(target):
+                logger.error(f"Rejected invalid target git ref: {target!r}")
+                return False
+            if run_git_command(["fetch", "origin", "--tags", "--force"]) is None:
+                return False
+            if run_git_command(["checkout", f"tags/{target}"]) is None:
+                return False
         elif channel == "beta":
             _, _, branch = get_installed_version_info()
-            run_git_command(["fetch", "origin", "--tags", "--force"])
-            run_git_command(["checkout", branch])
-            run_git_command(["pull", "origin", branch])
-        else:
-            run_git_command(["fetch", "origin", "--tags", "--force"])
-            latest_release = get_latest_github_release()
-            if latest_release:
-                tag_name = latest_release.get("tag_name")
-                run_git_command(["checkout", f"tags/{tag_name}"])
-            else:
-                logger.error("No GitHub release target found.")
+            safe_branch = branch if (_is_safe_git_ref(branch) and branch not in ("HEAD", "docker")) else "main"
+            if run_git_command(["fetch", "origin", "--tags", "--force"]) is None:
                 return False
-        
+            if run_git_command(["checkout", safe_branch]) is None:
+                return False
+            if run_git_command(["pull", "--ff-only", "origin", safe_branch]) is None:
+                return False
+        else:
+            if run_git_command(["fetch", "origin", "--tags", "--force"]) is None:
+                return False
+            latest_release = get_latest_github_release()
+            tag_name = latest_release.get("tag_name") if latest_release else None
+            if tag_name and _is_safe_git_ref(tag_name):
+                if run_git_command(["checkout", f"tags/{tag_name}"]) is None:
+                    return False
+            else:
+                logger.error("No valid GitHub release target found.")
+                return False
+
         # Upgrade python dependencies inside the same venv
         requirements_path = os.path.join(BASE_DIR, "backend", "requirements.txt")
         if os.path.exists(requirements_path):
@@ -297,7 +328,8 @@ def run_update_process(channel: str, target: str = None):
                 [sys.executable, "-m", "pip", "install", "-r", requirements_path],
                 cwd=BASE_DIR,
                 check=True,
-                capture_output=True
+                capture_output=True,
+                timeout=300,
             )
         return True
     except Exception as e:
@@ -315,7 +347,8 @@ def _run_auto_update_cycle():
         update_available, target_ver, _, _ = check_for_updates_internal(settings.update_channel, fetch_remote=True)
         if update_available:
             logger.info(f"Auto-update: installing new version {target_ver}")
-            return run_update_process(settings.update_channel, target_ver)
+            target_arg = None if settings.update_channel == "beta" else target_ver
+            return run_update_process(settings.update_channel, target_arg)
     finally:
         db.close()
     return False
@@ -326,17 +359,21 @@ async def auto_update_worker_loop():
         logger.info("Running in Docker container; background git auto-update loop is disabled.")
         return
 
-    # Initial sleep to avoid conflicts during startup
-    await asyncio.sleep(60)
-    while True:
-        try:
-            updated = await asyncio.to_thread(_run_auto_update_cycle)
-            if updated:
-                logger.info("Auto-update succeeded. Restarting server...")
-                await asyncio.sleep(2)
-                os.kill(os.getpid(), signal.SIGTERM)
-        except Exception as e:
-            logger.error(f"Error in auto-update worker: {e}")
-        
-        # Sleep for 12 hours
-        await asyncio.sleep(43200)
+    try:
+        # Initial sleep to avoid conflicts during startup
+        await asyncio.sleep(60)
+        while True:
+            try:
+                updated = await asyncio.to_thread(_run_auto_update_cycle)
+                if updated:
+                    logger.info("Auto-update succeeded. Restarting server...")
+                    await asyncio.sleep(2)
+                    os.kill(os.getpid(), signal.SIGTERM)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Error in auto-update worker: {e}")
+
+            await asyncio.sleep(43200)
+    except asyncio.CancelledError:
+        return

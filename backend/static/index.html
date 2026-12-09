@@ -69,9 +69,13 @@
                         <label>Super Admin Email</label>
                         <input type="text" name="schema_bypass_email" autocomplete="off" x-model="schemaBypassForm.email" placeholder="admin@polypress.local" style="width: 100%; border: 1px solid var(--border-glass); background: rgba(255,255,255,0.05); color: var(--text-primary); border-radius: 6px; padding: 8px;">
                     </div>
-                    <div class="field" style="margin-bottom: 20px;">
+                    <div class="field" style="margin-bottom: 12px;">
                         <label>Super Admin Password</label>
                         <input type="password" name="schema_bypass_password" autocomplete="new-password" x-model="schemaBypassForm.password" placeholder="••••••••" style="width: 100%; border: 1px solid var(--border-glass); background: rgba(255,255,255,0.05); color: var(--text-primary); border-radius: 6px; padding: 8px;">
+                    </div>
+                    <div class="field" style="margin-bottom: 20px;">
+                        <label>2FA Authenticator Code (if enabled)</label>
+                        <input type="text" name="schema_bypass_totp" autocomplete="one-time-code" x-model="schemaBypassForm.totp_code" placeholder="6-digit code" style="width: 100%; border: 1px solid var(--border-glass); background: rgba(255,255,255,0.05); color: var(--text-primary); border-radius: 6px; padding: 8px;">
                     </div>
                     <button @click="submitSchemaBypass()" class="btn btn-danger" style="width: 100%;" :disabled="schemaBypassing">
                         <span x-show="!schemaBypassing">Bypass Schema Check & Force Downgrade</span>
@@ -85,7 +89,7 @@
     <!-- Setup Wizard Page -->
     <div x-show="!loadingSession && !setupCompleted" class="login-container" style="display: none;">
         <div class="login-card" style="max-width: 550px; text-align: left;">
-            <img :src="'/branding/logo.png?v=' + logoVersion" alt="PolyPress Logo" class="login-logo" style="margin-left: auto; margin-right: auto;" onerror="this.src='https://raw.githubusercontent.com/FortAwesome/Font-Awesome/master/svgs/solid/newspaper.svg'">
+            <img :src="'/branding/logo.png?v=' + logoVersion" alt="PolyPress Logo" class="login-logo" style="margin-left: auto; margin-right: auto;" onerror="this.onerror=null; this.src='https://raw.githubusercontent.com/FortAwesome/Font-Awesome/master/svgs/solid/newspaper.svg'">
             <h1 class="login-title" style="text-align: center; margin-bottom: 5px;">Welcome to PolyPress</h1>
             <p class="login-subtitle" style="text-align: center; margin-bottom: 25px;">Self-Hosted Newsletter System Setup Wizard</p>
             
@@ -167,7 +171,7 @@
     <!-- Login Page -->
     <div x-show="!loadingSession && setupCompleted && !authenticated" class="login-container" style="display: none;">
         <div class="login-card">
-            <img :src="(globalSettings.app_logo || '/branding/logo.png') + '?v=' + logoVersion" alt="PolyPress Logo" class="login-logo" onerror="this.src='https://raw.githubusercontent.com/FortAwesome/Font-Awesome/solid/newspaper.svg'">
+            <img :src="(globalSettings.app_logo || '/branding/logo.png') + '?v=' + logoVersion" alt="PolyPress Logo" class="login-logo" onerror="this.onerror=null; this.src='https://raw.githubusercontent.com/FortAwesome/Font-Awesome/solid/newspaper.svg'">
             <h1 class="login-title" x-text="globalSettings.app_name || 'PolyPress'"></h1>
             <p class="login-subtitle">Email newsletter management</p>
 
@@ -395,7 +399,8 @@
                 <div x-html="templates.reports" x-show="activeTab === 'reports'"></div>
                 <div x-html="templates.admin" x-show="activeTab === 'admin'"></div>
             </div>
-
+        </main>
+    </div>
 
     <!-- MODAL OVERLAYS -->
 
@@ -1016,6 +1021,41 @@ X-PolyPress-Key: YOUR_API_KEY <span style="color: var(--text-muted); font-size: 
                         </div>
                     </div>
                 </div>
+                <!-- Pre-Flight Deliverability Linter Summary -->
+                <div style="margin-top: 15px; text-align: left; background: rgba(255,255,255,0.02); border: 1px solid var(--border-glass); border-radius: 8px; padding: 12px 15px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                        <span style="font-size: 12px; font-weight: 600; color: var(--color-accent); display: flex; align-items: center; gap: 6px;">
+                            <i data-lucide="shield-check" style="width: 14px; height: 14px;"></i> Pre-Flight Deliverability Check
+                        </span>
+                        <div style="display: flex; align-items: center; gap: 8px;">
+                            <template x-if="lintResult">
+                                <span class="badge" :class="lintResult.status === 'pass' ? 'badge-success' : (lintResult.status === 'warn' ? 'badge-warning' : 'badge-danger')" x-text="'Score: ' + lintResult.score + '/100'"></span>
+                            </template>
+                            <button type="button" @click="runCampaignLint(true)" class="btn btn-secondary btn-xs" style="padding: 3px 8px; font-size: 11px;" :disabled="lintLoading">
+                                <span x-text="lintLoading ? 'Checking...' : 'Check Live Links'"></span>
+                            </button>
+                        </div>
+                    </div>
+                    <template x-if="lintLoading && !lintResult">
+                        <div style="font-size: 12px; color: var(--text-muted);">Analyzing HTML size, unsubscribe link, links, and template syntax...</div>
+                    </template>
+                    <template x-if="lintResult">
+                        <div style="display: flex; flex-direction: column; gap: 6px; font-size: 12px;">
+                            <div style="display: flex; justify-content: space-between; color: var(--text-secondary);">
+                                <span>Gmail Clip Threshold (102 KB):</span>
+                                <span :style="lintResult.html_size_kb > 102 ? 'color: var(--color-danger); font-weight: 600;' : 'color: var(--color-success);'" x-text="lintResult.html_size_kb + ' / 102 KB'"></span>
+                            </div>
+                            <div style="max-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; margin-top: 4px;">
+                                <template x-for="chk in lintResult.checks.filter(c => c.severity !== 'pass')" :key="chk.id">
+                                    <div :style="'padding: 6px 8px; border-radius: 4px; font-size: 11px; ' + (chk.severity === 'error' ? 'background: rgba(239,68,68,0.12); color: #fca5a5;' : (chk.severity === 'warning' ? 'background: rgba(245,158,11,0.12); color: #fcd34d;' : 'background: rgba(59,130,246,0.1); color: #93c5fd;'))">
+                                        <strong x-text="chk.title + ': '"></strong><span x-text="chk.message"></span>
+                                    </div>
+                                </template>
+                                <div x-show="lintResult.checks.every(c => c.severity === 'pass')" style="color: var(--color-success); font-size: 11px;">All pre-flight deliverability checks passed.</div>
+                            </div>
+                        </div>
+                    </template>
+                </div>
             </div>
             <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 10px;">
                 <button @click="modals.confirmLaunch = false" class="btn btn-secondary">Cancel</button>
@@ -1023,6 +1063,50 @@ X-PolyPress-Key: YOUR_API_KEY <span style="color: var(--text-muted); font-size: 
                     <i data-lucide="eye" style="width: 14px; height: 14px;"></i> Preview Target List
                 </button>
                 <button @click="submitLaunchCampaign()" class="btn btn-primary" x-text="launchScheduling.enabled ? 'Schedule Send' : 'Launch Broadcast'"></button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Pre-Flight Deliverability Linter Modal -->
+    <div x-show="modals.campaignLint" class="modal-overlay" style="display: none;">
+        <div class="modal-content large" style="width: 680px; max-width: 95%;">
+            <div class="modal-header">
+                <h3>Pre-Flight Deliverability Report</h3>
+                <button @click="modals.campaignLint = false" class="close-btn"><i data-lucide="x"></i></button>
+            </div>
+            <div class="modal-body" style="display: flex; flex-direction: column; gap: 15px;">
+                <template x-if="lintLoading">
+                    <div style="padding: 25px; text-align: center; color: var(--text-secondary);">Running deliverability checks...</div>
+                </template>
+                <template x-if="!lintLoading && lintResult">
+                    <div style="display: flex; flex-direction: column; gap: 12px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.2); padding: 12px 15px; border-radius: 8px; border: 1px solid var(--border-glass);">
+                            <div>
+                                <div style="font-size: 12px; color: var(--text-secondary);">Deliverability Score</div>
+                                <div style="font-size: 22px; font-weight: 700;" x-text="lintResult.score + ' / 100'"></div>
+                            </div>
+                            <div style="text-align: right;">
+                                <div style="font-size: 12px; color: var(--text-secondary);">HTML Payload vs 102 KB Gmail Clip</div>
+                                <div style="font-size: 15px; font-weight: 600;" :style="lintResult.html_size_kb > 102 ? 'color: var(--color-danger);' : 'color: var(--color-success);'" x-text="lintResult.html_size_kb + ' KB (' + lintResult.html_size_bytes + ' bytes)'"></div>
+                            </div>
+                        </div>
+                        <div style="display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto;">
+                            <template x-for="chk in lintResult.checks" :key="chk.id">
+                                <div style="padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border-glass); background: rgba(255,255,255,0.02); display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
+                                    <div>
+                                        <div style="font-weight: 600; font-size: 13px;" x-text="chk.title"></div>
+                                        <div style="font-size: 12px; color: var(--text-secondary); margin-top: 2px;" x-text="chk.message"></div>
+                                    </div>
+                                    <span class="badge" :class="chk.severity === 'pass' ? 'badge-success' : (chk.severity === 'error' ? 'badge-danger' : (chk.severity === 'warning' ? 'badge-warning' : 'badge-muted'))" x-text="chk.severity.toUpperCase()"></span>
+                                </div>
+                            </template>
+                        </div>
+                    </div>
+                </template>
+            </div>
+            <div class="modal-footer">
+                <button @click="runCampaignLint(true)" class="btn btn-secondary" :disabled="lintLoading">Verify Live Links</button>
+                <button @click="modals.campaignLint = false" class="btn btn-primary">Close</button>
             </div>
         </div>
     </div>
@@ -1061,7 +1145,7 @@ X-PolyPress-Key: YOUR_API_KEY <span style="color: var(--text-muted); font-size: 
                 </div>
                 
                 <div style="border: 1px solid var(--border-glass); border-radius: 8px; overflow: hidden; background: #fff; height: 500px; position: relative;">
-                    <iframe id="previewIframe" sandbox="allow-same-origin" :src="previewIframeSrc" style="width: 100%; height: 100%; border: none;"></iframe>
+                    <iframe id="previewIframe" sandbox="" style="width: 100%; height: 100%; border: none;"></iframe>
                 </div>
             </div>
             <div class="modal-footer">
@@ -1198,7 +1282,7 @@ X-PolyPress-Key: YOUR_API_KEY <span style="color: var(--text-muted); font-size: 
                                             <td x-text="'Variant ' + vs.variant"></td>
                                             <td x-text="vs.sent"></td>
                                             <td x-text="vs.opens"></td>
-                                            <td x-text="vs.clicks"></td>
+                                            <td x-text="vs.unique_clicks !== undefined ? vs.unique_clicks : vs.clicks"></td>
                                             <td x-text="(vs.open_rate * 100).toFixed(1) + '%'"></td>
                                             <td x-text="(vs.click_rate * 100).toFixed(1) + '%'"></td>
                                         </tr>
@@ -1431,8 +1515,12 @@ X-PolyPress-Key: YOUR_API_KEY <span style="color: var(--text-muted); font-size: 
                                         <strong>Key Link:</strong> <span x-text="totpSetup.uri"></span>
                                     </div>
                                     <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.4;">
-                                        2. Enter the generated 6-digit verification code below to confirm setup:
+                                        2. Confirm your current password and enter the generated 6-digit verification code below:
                                     </p>
+                                    <div class="field" x-show="user.auth_type === 'local'">
+                                        <label>Current Password</label>
+                                        <input type="password" autocomplete="current-password" x-model="totpSetup.current_password" placeholder="Enter current password">
+                                    </div>
                                     <div class="field">
                                         <label>Verification Code</label>
                                         <input type="text" x-model="totpSetup.code" placeholder="123456" maxlength="6" style="text-align: center; font-size: 18px; letter-spacing: 2px;">
@@ -1554,7 +1642,7 @@ X-PolyPress-Key: YOUR_API_KEY <span style="color: var(--text-muted); font-size: 
                    x-text="dnsDetailRecord && dnsDetailRecord.type === 'ptr'
                      ? 'Checks that the reverse lookup (PTR) of the sending IP (' + (tenant.sending_ip_override || detectedPublicIp || 'Unknown IP') + ') resolves to a hostname containing or ending with ' + (tenant.direct_send ? 'the mail server identity (' + (globalSettings.mail_server_identity || 'polypress.local') + ')' : 'your sending domain (' + tenant.dkim_domain + ')') + '.'
                      : (dnsDetailRecord && dnsDetailRecord.type === 'blacklist'
-                       ? 'Checks if your sending IP (' + (tenant.sending_ip_override || detectedPublicIp || 'Unknown IP') + ') is listed on major public Real-time Blackhole Lists (zen.spamhaus.org, bl.spamcop.net, dnsbl.sorbs.net).'
+                       ? 'Checks if your sending IP (' + (tenant.sending_ip_override || detectedPublicIp || 'Unknown IP') + ') is listed on major public Real-time Blackhole Lists (zen.spamhaus.org, bl.spamcop.net).'
                        : 'Below are the resolved values queried live from all four test DNS nameservers:')">
                 </p>
                 <div style="display: flex; flex-direction: column; gap: 14px;">

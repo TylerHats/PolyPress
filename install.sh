@@ -21,6 +21,12 @@ echo "--> Installing dependencies from requirements.txt..."
 pip install --upgrade pip
 pip install -r backend/requirements.txt
 
+for secret_file in backend/.polypress_secret backend/.polypress_master.key; do
+    if [ -f "$secret_file" ]; then
+        chmod 600 "$secret_file"
+    fi
+done
+
 echo "--> PolyPress dependencies setup successfully!"
 
 # Systemd Service Creation Option
@@ -42,8 +48,10 @@ After=network.target
 [Service]
 Type=simple
 User=$CURR_USER
+UMask=0077
 WorkingDirectory=$WORKING_DIR
-ExecStart=$UVICORN_PATH main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*
+Environment="FORWARDED_ALLOW_IPS=127.0.0.1,::1"
+ExecStart=$UVICORN_PATH main:app --host 0.0.0.0 --port 8000 --proxy-headers
 Restart=always
 
 [Install]
@@ -69,7 +77,7 @@ echo "If systemd service was installed, the app is running."
 echo "Otherwise, launch it manually with:"
 echo "  source venv/bin/activate"
 echo "  cd backend"
-echo "  uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*"
+echo "  uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1,::1"
 echo ""
 echo "Open http://localhost:8000/ in your browser to begin onboarding."
 echo "================================================="

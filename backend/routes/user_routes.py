@@ -1,9 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from database import get_db, User, Tenant
 import auth
 
 router = APIRouter(prefix="/api/admin/users", tags=["users"])
+
+VALID_USER_ROLES = {"super_admin", "tenant_admin", "tenant_user", "pending"}
+VALID_AUTH_TYPES = {"local", "oidc"}
 
 @router.get("")
 def list_users(db: Session = Depends(get_db), current_user: User = Depends(auth.require_tenant_admin)):
@@ -17,7 +21,7 @@ def list_users(db: Session = Depends(get_db), current_user: User = Depends(auth.
             if u.id == current_user.id:
                 users.append(u)
                 continue
-            if u.role != "tenant_user":
+            if u.role not in ("tenant_user", "pending"):
                 continue
             u_tenants = set(u.allowed_tenants or ([u.tenant_id] if u.tenant_id else []))
             if u_tenants.issubset(admin_tenants) and len(u_tenants) > 0:
@@ -55,29 +59,44 @@ def list_users(db: Session = Depends(get_db), current_user: User = Depends(auth.
 
 @router.post("")
 def create_user(payload: dict, db: Session = Depends(get_db), current_user: User = Depends(auth.require_tenant_admin)):
-    email = payload.get("email")
-    name = payload.get("name")
+    email = (payload.get("email") or "").strip()
+    name = (payload.get("name") or "").strip()
     password = payload.get("password")
-    role = payload.get("role", "tenant_user")
+    role = (payload.get("role") or "tenant_user").strip()
     tenant_id = payload.get("tenant_id")
-    auth_type = payload.get("auth_type", "local")
-    
-    if not email or not name or (auth_type == "local" and not password):
-        raise HTTPException(status_code=400, detail="Email and name are required (and password for local accounts)")
-        
-    # Unique email check
-    existing = db.query(User).filter(User.email == email).first()
+    auth_type = (payload.get("auth_type") or "local").strip().lower()
+
+    if role not in VALID_USER_ROLES:
+        raise HTTPException(status_code=400, detail="Invalid role specified")
+    if auth_type not in VALID_AUTH_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid authentication type specified")
+
+    if not email or "@" not in email or not name or (auth_type == "local" and not password):
+        raise HTTPException(status_code=400, detail="Valid email and name are required (and password for local accounts)")
+    if auth_type == "local" and len(str(password)) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+
+    # Unique case-insensitive email check
+    existing = db.query(User).filter(func.lower(User.email) == email.lower()).first()
     if existing:
         raise HTTPException(status_code=400, detail="A user with this email address already exists")
-        
+
     # Enforce scoping rules
-    allowed_tenants = payload.get("allowed_tenants", [])
+    raw_allowed = payload.get("allowed_tenants", [])
+    allowed_tenants = []
+    if isinstance(raw_allowed, list):
+        for tid_val in raw_allowed:
+            try:
+                allowed_tenants.append(int(tid_val))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid tenant ID in allowed_tenants")
+
     if current_user.role != "super_admin":
         # Tenant admins can only create users within their own tenant context
         tenant_id = current_user.tenant_id
-        allowed_tenants = [tenant_id]
-        if role not in ["tenant_admin", "tenant_user"]:
-            role = "tenant_user"
+        allowed_tenants = [tenant_id] if tenant_id else []
+        if role not in ["tenant_admin", "tenant_user", "pending"]:
+            raise HTTPException(status_code=403, detail="Tenant administrators cannot create super_admin users")
     else:
         if role == "super_admin":
             tenant_id = None
@@ -87,17 +106,21 @@ def create_user(payload: dict, db: Session = Depends(get_db), current_user: User
                 tenant_id = allowed_tenants[0]
             else:
                 tenant_id = payload.get("tenant_id")
-                if tenant_id:
+                if tenant_id is not None:
+                    try:
+                        tenant_id = int(tenant_id)
+                    except (TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail="Invalid tenant_id")
                     allowed_tenants = [tenant_id]
             
     user = User(
         email=email,
         name=name,
-        password_hash=auth.hash_password(password) if (auth_type == "local" and password) else None,
+        password_hash=auth.hash_password(str(password)) if (auth_type == "local" and password) else None,
         role=role,
         tenant_id=tenant_id,
         allowed_tenants=allowed_tenants,
-        is_active=payload.get("is_active", True),
+        is_active=bool(payload.get("is_active", True)),
         auth_type=auth_type
     )
     db.add(user)
@@ -112,68 +135,107 @@ def update_user(user_id: int, payload: dict, db: Session = Depends(get_db), curr
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
         
-    # Scoping check (Bug 4)
     if current_user.role != "super_admin":
-        if user.role != "tenant_user":
+        if user.role not in ("tenant_user", "pending"):
             raise HTTPException(status_code=403, detail="Not authorized to edit users with administrative roles")
         admin_tenants = set(current_user.allowed_tenants or ([current_user.tenant_id] if current_user.tenant_id else []))
         user_tenants = set(user.allowed_tenants or ([user.tenant_id] if user.tenant_id else []))
         if not user_tenants.issubset(admin_tenants) or len(user_tenants) == 0:
             raise HTTPException(status_code=403, detail="Not authorized to edit users outside your workspace context scopes")
-        
-    if "name" in payload:
-        user.name = payload["name"]
+
+    revoke_tokens = False
+
+    if "name" in payload and str(payload.get("name") or "").strip():
+        user.name = str(payload["name"]).strip()
     if "email" in payload:
-        # Check if email is being updated and conflicts
-        new_email = payload["email"]
-        if new_email != user.email:
-            existing = db.query(User).filter(User.email == new_email).first()
+        new_email = str(payload["email"] or "").strip()
+        if not new_email or "@" not in new_email:
+            raise HTTPException(status_code=400, detail="Invalid email address")
+        if new_email.lower() != (user.email or "").lower():
+            existing = db.query(User).filter(func.lower(User.email) == new_email.lower(), User.id != user.id).first()
             if existing:
                 raise HTTPException(status_code=400, detail="Email address is already in use")
             user.email = new_email
+            revoke_tokens = True
+        elif new_email != user.email:
+            user.email = new_email
             
     if "role" in payload:
-        new_role = payload["role"]
+        new_role = str(payload["role"] or "").strip()
+        if new_role not in VALID_USER_ROLES:
+            raise HTTPException(status_code=400, detail="Invalid role specified")
         if current_user.role == "super_admin":
+            if user.role != new_role:
+                revoke_tokens = True
             user.role = new_role
         else:
-            # Tenant admins cannot grant super admin privileges
             if new_role not in ["tenant_admin", "tenant_user", "pending"]:
                 raise HTTPException(status_code=403, detail="Invalid role modification permissions")
+            if user.role != new_role:
+                revoke_tokens = True
             user.role = new_role
             
     if "allowed_tenants" in payload and current_user.role == "super_admin":
-        user.allowed_tenants = payload["allowed_tenants"]
-        if payload["allowed_tenants"]:
-            user.tenant_id = payload["allowed_tenants"][0]
-        else:
-            user.tenant_id = None
+        raw_allowed = payload["allowed_tenants"] or []
+        if not isinstance(raw_allowed, list):
+            raise HTTPException(status_code=400, detail="allowed_tenants must be a list")
+        clean_allowed = []
+        for tid_val in raw_allowed:
+            try:
+                clean_allowed.append(int(tid_val))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid tenant ID in allowed_tenants")
+        user.allowed_tenants = clean_allowed
+        user.tenant_id = clean_allowed[0] if clean_allowed else None
+        revoke_tokens = True
     elif "tenant_id" in payload and current_user.role == "super_admin":
-        user.tenant_id = payload["tenant_id"]
-        if payload["tenant_id"]:
-            user.allowed_tenants = [payload["tenant_id"]]
-        else:
-            user.allowed_tenants = []
+        raw_tid = payload["tenant_id"]
+        if raw_tid is not None:
+            try:
+                raw_tid = int(raw_tid)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid tenant_id")
+        user.tenant_id = raw_tid
+        user.allowed_tenants = [raw_tid] if raw_tid else []
+        revoke_tokens = True
         
     if "is_active" in payload:
-        # Don't let users deactivate themselves
-        if user.id == current_user.id:
+        new_active = bool(payload["is_active"])
+        if user.id == current_user.id and not new_active:
             raise HTTPException(status_code=400, detail="You cannot deactivate your own account")
-        user.is_active = payload["is_active"]
+        if not new_active and user.is_active:
+            revoke_tokens = True
+        user.is_active = new_active
         
     if payload.get("reset_2fa") or payload.get("disable_2fa"):
         user.totp_enabled = False
         user.totp_secret = None
+        revoke_tokens = True
+
+    if "auth_type" in payload:
+        new_auth_type = str(payload["auth_type"] or "").strip().lower()
+        if new_auth_type not in VALID_AUTH_TYPES:
+            raise HTTPException(status_code=400, detail="Invalid authentication type")
+        if new_auth_type != user.auth_type:
+            if current_user.role != "super_admin":
+                raise HTTPException(status_code=403, detail="Only super_admin can switch user authentication type")
+            user.auth_type = new_auth_type
+            revoke_tokens = True
+            if user.auth_type == "oidc":
+                user.totp_enabled = False
+                user.totp_secret = None
+                user.password_hash = None
         
     if "password" in payload and payload["password"]:
-        user.password_hash = auth.hash_password(payload["password"])
-        
-    if "auth_type" in payload:
-        user.auth_type = payload["auth_type"]
-        if user.auth_type == "oidc":
-            user.totp_enabled = False
-            user.totp_secret = None
-            user.password_hash = None
+        if user.auth_type != "local":
+            raise HTTPException(status_code=400, detail="Cannot set a local password for an OIDC account")
+        if len(str(payload["password"])) < 8:
+            raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+        user.password_hash = auth.hash_password(str(payload["password"]))
+        revoke_tokens = True
+
+    if revoke_tokens:
+        user.token_version = (user.token_version or 1) + 1
         
     db.commit()
     return {"status": "success"}
@@ -187,9 +249,8 @@ def delete_user(user_id: int, db: Session = Depends(get_db), current_user: User 
     if user.id == current_user.id:
         raise HTTPException(status_code=400, detail="You cannot delete your own account")
         
-    # Scoping check (Bug 4)
     if current_user.role != "super_admin":
-        if user.role != "tenant_user":
+        if user.role not in ("tenant_user", "pending"):
             raise HTTPException(status_code=403, detail="Not authorized to delete users with administrative roles")
         admin_tenants = set(current_user.allowed_tenants or ([current_user.tenant_id] if current_user.tenant_id else []))
         user_tenants = set(user.allowed_tenants or ([user.tenant_id] if user.tenant_id else []))

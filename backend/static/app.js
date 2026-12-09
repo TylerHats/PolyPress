@@ -1,33 +1,195 @@
+        const _SAFE_INLINE_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 's', 'del', 'br', 'span', 'a', 'small', 'sub', 'sup', 'code']);
+
+        function sanitizeUrl(rawUrl, allowImageData = false) {
+            if (!rawUrl || typeof rawUrl !== 'string') return '#';
+            const trimmed = rawUrl.trim();
+            if (!trimmed) return '#';
+            const lower = trimmed.toLowerCase();
+            if (trimmed.startsWith('{{') && trimmed.endsWith('}}')) return trimmed;
+            if (trimmed.startsWith('#')) return trimmed;
+            if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+            if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:') || lower.startsWith('tel:')) {
+                return trimmed;
+            }
+            if (allowImageData && /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(trimmed)) {
+                return trimmed;
+            }
+            return allowImageData ? '' : '#';
+        }
+
+        function sanitizeCssValue(val, fallback = '') {
+            if (val === null || val === undefined) return fallback;
+            const s = String(val).replace(/[;{}<>"'`]/g, '');
+            if (/(?:javascript|vbscript|expression\s*\(|url\s*\()/i.test(s)) {
+                return fallback;
+            }
+            return s.trim() || fallback;
+        }
+
+        function escapeHtmlAttr(val) {
+            return String(val || '')
+                .replace(/&/g, '&amp;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+        }
+
+        function _sanitizeInlineSpanStyle(styleStr) {
+            const allowed = [];
+            String(styleStr || '').split(';').forEach(decl => {
+                const idx = decl.indexOf(':');
+                if (idx <= 0) return;
+                const prop = decl.slice(0, idx).trim().toLowerCase();
+                const val = sanitizeCssValue(decl.slice(idx + 1), '');
+                if (!val) return;
+                if (['color', 'font-weight', 'font-style', 'text-decoration'].includes(prop)) {
+                    allowed.push(`${prop}:${val}`);
+                }
+            });
+            return allowed.join(';');
+        }
+
+        function _serializeSafeDomNode(node) {
+            if (!node) return '';
+            if (node.nodeType === 3) {
+                return escapeHtmlAttr(node.nodeValue || '');
+            }
+            if (node.nodeType !== 1) return '';
+            const tag = (node.tagName || '').toLowerCase();
+            if (['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'form'].includes(tag)) {
+                return '';
+            }
+            let childrenHtml = '';
+            node.childNodes.forEach(ch => {
+                childrenHtml += _serializeSafeDomNode(ch);
+            });
+            if (!_SAFE_INLINE_TAGS.has(tag)) {
+                return childrenHtml;
+            }
+            if (tag === 'br') return '<br>';
+            let attrs = '';
+            if (tag === 'a') {
+                const href = sanitizeUrl(node.getAttribute('href') || '#', false);
+                attrs += ` href="${escapeHtmlAttr(href)}"`;
+                const tgt = node.getAttribute('target');
+                if (tgt === '_blank' || tgt === '_self') {
+                    attrs += ` target="${tgt}" rel="noopener noreferrer"`;
+                }
+            } else if (tag === 'span') {
+                const st = _sanitizeInlineSpanStyle(node.getAttribute('style') || '');
+                if (st) attrs += ` style="${escapeHtmlAttr(st)}"`;
+            }
+            return `<${tag}${attrs}>${childrenHtml}</${tag}>`;
+        }
+
+        function sanitizeBlockHtml(raw, convertNewlines = false) {
+            let text = String(raw || '');
+            if (convertNewlines) {
+                text = text.replace(/\n/g, '<br>');
+            }
+            if (!text) return '';
+            if (typeof DOMParser !== 'undefined') {
+                const doc = new DOMParser().parseFromString(text, 'text/html');
+                let out = '';
+                doc.body.childNodes.forEach(ch => {
+                    out += _serializeSafeDomNode(ch);
+                });
+                return out;
+            }
+            return escapeHtmlAttr(text);
+        }
+
+        function _sanitizePreviewCssText(cssText) {
+            return String(cssText || '')
+                .replace(/@import\b[^;\n]*(?:;|$)/gi, '')
+                .replace(/expression\s*\(/gi, 'invalid-expr(')
+                .replace(/(?:java|vb)script\s*:/gi, 'invalid-proto:')
+                .replace(/\b(?:behavior|-moz-binding)\s*:/gi, 'invalid-prop:');
+        }
+
+        function sanitizeFullHtmlForPreview(rawHtml) {
+            const s = String(rawHtml || '');
+            if (!s) return '';
+            if (typeof DOMParser !== 'undefined') {
+                const doc = new DOMParser().parseFromString(s, 'text/html');
+                doc.querySelectorAll('script, iframe, object, embed, applet, base, form, link[rel="import" i], meta[http-equiv="refresh" i]').forEach(el => el.remove());
+                doc.querySelectorAll('style').forEach(styleEl => {
+                    styleEl.textContent = _sanitizePreviewCssText(styleEl.textContent || '');
+                });
+                const urlAttrs = new Set(['href', 'src', 'action', 'xlink:href', 'poster']);
+                doc.querySelectorAll('*').forEach(el => {
+                    Array.from(el.attributes).forEach(attr => {
+                        const name = attr.name.toLowerCase();
+                        if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+                            el.removeAttribute(attr.name);
+                            return;
+                        }
+                        if (urlAttrs.has(name)) {
+                            const norm = attr.value.replace(/[\s\u0000-\u001f]+/g, '').toLowerCase();
+                            if (norm.startsWith('javascript:') || norm.startsWith('vbscript:') || norm.startsWith('data:text/html')) {
+                                el.removeAttribute(attr.name);
+                            }
+                        } else if (name === 'style') {
+                            el.setAttribute('style', _sanitizePreviewCssText(attr.value));
+                        }
+                    });
+                });
+                return '<!DOCTYPE html>' + doc.documentElement.outerHTML;
+            }
+            return _sanitizePreviewCssText(s)
+                .replace(/<(script|iframe|object|embed|applet|base|form)\b[\s\S]*?(?:<\/\1\s*>|\/>)/gi, '')
+                .replace(/<\/?(script|iframe|object|embed|applet|base|form)\b[^>]*>/gi, '')
+                .replace(/<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*>/gi, '')
+                .replace(/<link\b[^>]*rel\s*=\s*(?:"import"|'import'|import)[^>]*>/gi, '')
+                .replace(/\s(?:on[a-z0-9_-]+|srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+                .replace(/\s(href|src|action|xlink:href|poster)\s*=\s*(?:"\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^']*'|\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^\s>]*)/gi, '');
+        }
+
         function compileBlocksToHtml(blocks, customFooterHtml = null, isFooterMode = false) {
             function compileSingleBlock(b) {
                 if (!b) return '';
                 if (b.type === 'paragraph') {
+                    const align = sanitizeCssValue(b.align, 'left');
+                    const padding = sanitizeCssValue(b.padding, '10px 0');
+                    const size = sanitizeCssValue(b.size, '16px');
+                    const color = sanitizeCssValue(b.color, '#374151');
                     return `
                     <tr>
-                        <td align="${b.align || 'left'}" style="padding: ${b.padding || '10px 0'};">
-                            <p style="margin: 0; font-family: sans-serif; font-size: ${b.size || '16px'}; color: ${b.color || '#374151'}; line-height: 1.6; text-align: ${b.align || 'left'};">
-                                ${(b.text || '').replace(/\n/g, '<br>')}
+                        <td align="${escapeHtmlAttr(align)}" style="padding: ${padding};">
+                            <p style="margin: 0; font-family: sans-serif; font-size: ${size}; color: ${color}; line-height: 1.6; text-align: ${align};">
+                                ${sanitizeBlockHtml(b.text || '', true)}
                             </p>
                         </td>
                     </tr>`;
                 } else if (b.type === 'heading') {
+                    const align = sanitizeCssValue(b.align, 'center');
+                    const padding = sanitizeCssValue(b.padding, '10px 0');
+                    const size = sanitizeCssValue(b.size, '28px');
+                    const color = sanitizeCssValue(b.color, '#111827');
                     return `
                     <tr>
-                        <td align="${b.align || 'center'}" style="padding: ${b.padding || '10px 0'};">
-                            <h1 style="margin: 0; font-family: sans-serif; font-size: ${b.size || '28px'}; color: ${b.color || '#111827'}; font-weight: bold; line-height: 1.3; text-align: ${b.align || 'center'};">
-                                ${b.text || ''}
+                        <td align="${escapeHtmlAttr(align)}" style="padding: ${padding};">
+                            <h1 style="margin: 0; font-family: sans-serif; font-size: ${size}; color: ${color}; font-weight: bold; line-height: 1.3; text-align: ${align};">
+                                ${sanitizeBlockHtml(b.text || '', false)}
                             </h1>
                         </td>
                     </tr>`;
                 } else if (b.type === 'button') {
+                    const align = sanitizeCssValue(b.align, 'center');
+                    const bgColor = sanitizeCssValue(b.bg_color, '#4f46e5');
+                    const borderRadius = sanitizeCssValue(b.border_radius, '6px');
+                    const padding = sanitizeCssValue(b.padding, '12px 24px');
+                    const textColor = sanitizeCssValue(b.text_color, '#ffffff');
+                    const href = sanitizeUrl(b.url || '#', false);
                     return `
                     <tr>
-                        <td align="${b.align || 'center'}" style="padding: 15px 0;">
+                        <td align="${escapeHtmlAttr(align)}" style="padding: 15px 0;">
                             <table border="0" cellpadding="0" cellspacing="0" style="margin: 0 auto; border-collapse: separate;">
                                 <tr>
-                                    <td align="center" bgcolor="${b.bg_color || '#4f46e5'}" style="border-radius: ${b.border_radius || '6px'};">
-                                        <a href="${b.url || '#'}" target="_blank" style="display: inline-block; padding: ${b.padding || '12px 24px'}; font-family: sans-serif; font-size: 15px; font-weight: bold; color: ${b.text_color || '#ffffff'}; text-decoration: none; border-radius: ${b.border_radius || '6px'};">
-                                            ${b.text || ''}
+                                    <td align="center" bgcolor="${escapeHtmlAttr(bgColor)}" style="border-radius: ${borderRadius};">
+                                        <a href="${escapeHtmlAttr(href)}" target="_blank" style="display: inline-block; padding: ${padding}; font-family: sans-serif; font-size: 15px; font-weight: bold; color: ${textColor}; text-decoration: none; border-radius: ${borderRadius};">
+                                            ${escapeHtmlAttr(b.text || '')}
                                         </a>
                                     </td>
                                 </tr>
@@ -35,30 +197,38 @@
                         </td>
                     </tr>`;
                 } else if (b.type === 'image') {
-                    const imgStyle = `display: block; width: 100%; max-width: 600px; height: auto; border: 0; border-radius: ${b.border_radius || '0px'};`;
-                    const imgHtml = `<img src="${b.url || 'https://picsum.photos/600/300'}" alt="${b.alt || 'Image'}" style="${imgStyle}" />`;
-                    const content = (b.link_url && b.link_url.trim()) ? `<a href="${b.link_url.trim()}" target="_blank" style="display: block; text-decoration: none;">${imgHtml}</a>` : imgHtml;
+                    const borderRadius = sanitizeCssValue(b.border_radius, '0px');
+                    const padding = sanitizeCssValue(b.padding, '10px 0');
+                    const imgSrc = sanitizeUrl(b.url || 'https://picsum.photos/600/300', true) || 'https://picsum.photos/600/300';
+                    const imgStyle = `display: block; width: 100%; max-width: 600px; height: auto; border: 0; border-radius: ${borderRadius};`;
+                    const imgHtml = `<img src="${escapeHtmlAttr(imgSrc)}" alt="${escapeHtmlAttr(b.alt || 'Image')}" style="${imgStyle}" />`;
+                    const linkHref = (b.link_url && b.link_url.trim()) ? sanitizeUrl(b.link_url.trim(), false) : '';
+                    const content = (linkHref && linkHref !== '#') ? `<a href="${escapeHtmlAttr(linkHref)}" target="_blank" style="display: block; text-decoration: none;">${imgHtml}</a>` : imgHtml;
                     return `
                     <tr>
-                        <td align="center" style="padding: ${b.padding || '10px 0'};">
+                        <td align="center" style="padding: ${padding};">
                             ${content}
                         </td>
                     </tr>`;
                 } else if (b.type === 'divider') {
+                    const padding = sanitizeCssValue(b.padding, '20px 0');
+                    const height = sanitizeCssValue(b.height, '1px');
+                    const color = sanitizeCssValue(b.color, '#e5e7eb');
                     return `
                     <tr>
-                        <td style="padding: ${b.padding || '20px 0'};">
+                        <td style="padding: ${padding};">
                             <table border="0" cellpadding="0" cellspacing="0" width="100%">
                                 <tr>
-                                    <td height="${b.height || '1px'}" bgcolor="${b.color || '#e5e7eb'}" style="font-size: 1px; line-height: 1px;">&nbsp;</td>
+                                    <td height="${escapeHtmlAttr(height)}" bgcolor="${escapeHtmlAttr(color)}" style="font-size: 1px; line-height: 1px;">&nbsp;</td>
                                 </tr>
                             </table>
                         </td>
                     </tr>`;
                 } else if (b.type === 'spacer') {
+                    const height = sanitizeCssValue(b.height, '20px');
                     return `
                     <tr>
-                        <td height="${b.height || '20px'}" style="font-size: 1px; line-height: 1px;">&nbsp;</td>
+                        <td height="${escapeHtmlAttr(height)}" style="font-size: 1px; line-height: 1px;">&nbsp;</td>
                     </tr>`;
                 }
                 return '';
@@ -90,20 +260,22 @@
                     
                     let leftHtml = '';
                     if (block.left.type === 'paragraph') {
-                        leftHtml = `<div style="text-align: ${block.left.align || 'left'}; color: ${block.left.color || '#334155'}; font-family: sans-serif; font-size: ${block.left.size || '15px'}; line-height: 1.5;">${block.left.text}</div>`;
+                        leftHtml = `<div style="text-align: ${sanitizeCssValue(block.left.align, 'left')}; color: ${sanitizeCssValue(block.left.color, '#334155')}; font-family: sans-serif; font-size: ${sanitizeCssValue(block.left.size, '15px')}; line-height: 1.5;">${sanitizeBlockHtml(block.left.text || '', true)}</div>`;
                     } else if (block.left.type === 'heading') {
-                        leftHtml = `<h3 style="text-align: ${block.left.align || 'center'}; color: ${block.left.color || '#1e293b'}; font-family: sans-serif; font-size: ${block.left.size || '22px'}; margin: 0 0 10px 0;">${block.left.text}</h3>`;
+                        leftHtml = `<h3 style="text-align: ${sanitizeCssValue(block.left.align, 'center')}; color: ${sanitizeCssValue(block.left.color, '#1e293b')}; font-family: sans-serif; font-size: ${sanitizeCssValue(block.left.size, '22px')}; margin: 0 0 10px 0;">${sanitizeBlockHtml(block.left.text || '', false)}</h3>`;
                     } else if (block.left.type === 'image') {
-                        const imgStyle = `display: block; width: 100%; height: auto; border: 0; border-radius: ${block.left.border_radius || '4px'};`;
-                        const imgHtml = `<img src="${block.left.url || 'https://picsum.photos/300/150'}" alt="${block.left.alt || ''}" style="${imgStyle}" />`;
-                        leftHtml = (block.left.link_url && block.left.link_url.trim()) ? `<a href="${block.left.link_url.trim()}" target="_blank" style="display: block; text-decoration: none;">${imgHtml}</a>` : imgHtml;
+                        const imgStyle = `display: block; width: 100%; height: auto; border: 0; border-radius: ${sanitizeCssValue(block.left.border_radius, '4px')};`;
+                        const imgSrc = sanitizeUrl(block.left.url || 'https://picsum.photos/300/150', true) || 'https://picsum.photos/300/150';
+                        const imgHtml = `<img src="${escapeHtmlAttr(imgSrc)}" alt="${escapeHtmlAttr(block.left.alt || '')}" style="${imgStyle}" />`;
+                        const linkHref = (block.left.link_url && block.left.link_url.trim()) ? sanitizeUrl(block.left.link_url.trim(), false) : '';
+                        leftHtml = (linkHref && linkHref !== '#') ? `<a href="${escapeHtmlAttr(linkHref)}" target="_blank" style="display: block; text-decoration: none;">${imgHtml}</a>` : imgHtml;
                     } else if (block.left.type === 'button') {
                         leftHtml = `
-                        <table border="0" cellpadding="0" cellspacing="0" align="${block.left.align || 'center'}">
+                        <table border="0" cellpadding="0" cellspacing="0" align="${escapeHtmlAttr(sanitizeCssValue(block.left.align, 'center'))}">
                             <tr>
-                                <td align="center" bgcolor="${block.left.bg_color || '#4f46e5'}" style="border-radius: 4px;">
-                                    <a href="${block.left.url || '#'}" target="_blank" style="display: inline-block; padding: 8px 16px; font-family: sans-serif; font-size: 13px; font-weight: bold; color: ${block.left.text_color || '#ffffff'}; text-decoration: none; border-radius: 4px;">
-                                        ${block.left.text}
+                                <td align="center" bgcolor="${escapeHtmlAttr(sanitizeCssValue(block.left.bg_color, '#4f46e5'))}" style="border-radius: 4px;">
+                                    <a href="${escapeHtmlAttr(sanitizeUrl(block.left.url || '#', false))}" target="_blank" style="display: inline-block; padding: 8px 16px; font-family: sans-serif; font-size: 13px; font-weight: bold; color: ${sanitizeCssValue(block.left.text_color, '#ffffff')}; text-decoration: none; border-radius: 4px;">
+                                        ${escapeHtmlAttr(block.left.text || '')}
                                     </a>
                                 </td>
                             </tr>
@@ -112,20 +284,22 @@
                     
                     let rightHtml = '';
                     if (block.right.type === 'paragraph') {
-                        rightHtml = `<div style="text-align: ${block.right.align || 'left'}; color: ${block.right.color || '#334155'}; font-family: sans-serif; font-size: ${block.right.size || '15px'}; line-height: 1.5;">${block.right.text}</div>`;
+                        rightHtml = `<div style="text-align: ${sanitizeCssValue(block.right.align, 'left')}; color: ${sanitizeCssValue(block.right.color, '#334155')}; font-family: sans-serif; font-size: ${sanitizeCssValue(block.right.size, '15px')}; line-height: 1.5;">${sanitizeBlockHtml(block.right.text || '', true)}</div>`;
                     } else if (block.right.type === 'heading') {
-                        rightHtml = `<h3 style="text-align: ${block.right.align || 'center'}; color: ${block.right.color || '#1e293b'}; font-family: sans-serif; font-size: ${block.right.size || '22px'}; margin: 0 0 10px 0;">${block.right.text}</h3>`;
+                        rightHtml = `<h3 style="text-align: ${sanitizeCssValue(block.right.align, 'center')}; color: ${sanitizeCssValue(block.right.color, '#1e293b')}; font-family: sans-serif; font-size: ${sanitizeCssValue(block.right.size, '22px')}; margin: 0 0 10px 0;">${sanitizeBlockHtml(block.right.text || '', false)}</h3>`;
                     } else if (block.right.type === 'image') {
-                        const imgStyle = `display: block; width: 100%; height: auto; border: 0; border-radius: ${block.right.border_radius || '4px'};`;
-                        const imgHtml = `<img src="${block.right.url || 'https://picsum.photos/300/150'}" alt="${block.right.alt || ''}" style="${imgStyle}" />`;
-                        rightHtml = (block.right.link_url && block.right.link_url.trim()) ? `<a href="${block.right.link_url.trim()}" target="_blank" style="display: block; text-decoration: none;">${imgHtml}</a>` : imgHtml;
+                        const imgStyle = `display: block; width: 100%; height: auto; border: 0; border-radius: ${sanitizeCssValue(block.right.border_radius, '4px')};`;
+                        const imgSrc = sanitizeUrl(block.right.url || 'https://picsum.photos/300/150', true) || 'https://picsum.photos/300/150';
+                        const imgHtml = `<img src="${escapeHtmlAttr(imgSrc)}" alt="${escapeHtmlAttr(block.right.alt || '')}" style="${imgStyle}" />`;
+                        const linkHref = (block.right.link_url && block.right.link_url.trim()) ? sanitizeUrl(block.right.link_url.trim(), false) : '';
+                        rightHtml = (linkHref && linkHref !== '#') ? `<a href="${escapeHtmlAttr(linkHref)}" target="_blank" style="display: block; text-decoration: none;">${imgHtml}</a>` : imgHtml;
                     } else if (block.right.type === 'button') {
                         rightHtml = `
-                        <table border="0" cellpadding="0" cellspacing="0" align="${block.right.align || 'center'}">
+                        <table border="0" cellpadding="0" cellspacing="0" align="${escapeHtmlAttr(sanitizeCssValue(block.right.align, 'center'))}">
                             <tr>
-                                <td align="center" bgcolor="${block.right.bg_color || '#4f46e5'}" style="border-radius: 4px;">
-                                    <a href="${block.right.url || '#'}" target="_blank" style="display: inline-block; padding: 8px 16px; font-family: sans-serif; font-size: 13px; font-weight: bold; color: ${block.right.text_color || '#ffffff'}; text-decoration: none; border-radius: 4px;">
-                                        ${block.right.text}
+                                <td align="center" bgcolor="${escapeHtmlAttr(sanitizeCssValue(block.right.bg_color, '#4f46e5'))}" style="border-radius: 4px;">
+                                    <a href="${escapeHtmlAttr(sanitizeUrl(block.right.url || '#', false))}" target="_blank" style="display: inline-block; padding: 8px 16px; font-family: sans-serif; font-size: 13px; font-weight: bold; color: ${sanitizeCssValue(block.right.text_color, '#ffffff')}; text-decoration: none; border-radius: 4px;">
+                                        ${escapeHtmlAttr(block.right.text || '')}
                                     </a>
                                 </td>
                             </tr>
@@ -284,7 +458,7 @@
                 },
                 totpRequired: false,
                 totpForm: { email: '', code: '', challenge_token: '' },
-                totpSetup: { secret: '', uri: '', code: '', step: 1 },
+                totpSetup: { secret: '', uri: '', code: '', current_password: '', step: 1 },
                 dnsTestResults: {
                     mx: { status: 'missing', sources: { local: [], cloudflare: [], google: [], quad9: [] } },
                     spf: { status: 'missing', sources: { local: [], cloudflare: [], google: [], quad9: [] }, spf_warning: '' },
@@ -328,7 +502,7 @@
                 hostAdminMode: true,
                 activeTenantId: localStorage.getItem('polypress_active_tenant') || null,
                 usersList: [],
-                userForm: { id: null, email: '', name: '', password: '', role: 'tenant_user', tenant_id: null, allowed_tenants: [] },
+                userForm: { id: null, email: '', name: '', password: '', role: 'tenant_user', tenant_id: null, allowed_tenants: [], auth_type: 'local', is_active: true },
                 userModalOpen: false,
                 profileModalOpen: false,
                 profileForm: { name: '', current_password: '', password: '' },
@@ -337,11 +511,11 @@
                 loadingSession: true,
                 mobileSidebarOpen: false,
                 user: { id: null, email: '', name: '', role: '', tenant_id: null, totp_enabled: false },
-                tenant: { id: null, name: '', direct_send: false, mta_from_prefix: 'noreply', speed_emails_per_hour: 500, queue_send_order: 'default', bounce_provider: 'imap', bounce_webhook_token: '', subscription_confirmed_html: '', unsubscribed_html: '' },
+                tenant: { id: null, name: '', direct_send: false, mta_from_prefix: 'noreply', speed_emails_per_hour: 500, queue_send_order: 'default', bounce_provider: 'imap', bounce_webhook_token: '', verp_enabled: true, subscription_confirmed_html: '', unsubscribed_html: '' },
                 globalSettings: { app_name: '', app_logo: null, public_url: '', oidc_enabled: false, local_login_enabled: true, oidc_require_email_verified: false, auto_update: false, update_channel: 'stable', backup_token: '', external_backup_url: '', external_backup_auth_header: '', sending_ip_override: '', oidc_role_claim: 'role', oidc_tenant_claim: 'tenant', oidc_super_admin_value: 'super_admin', oidc_tenant_admin_value: 'tenant_admin', oidc_tenant_user_value: 'tenant_user', backup_interval_hours: 0, backup_retention_count: 10, max_global_sending_threads: 50, max_domain_sending_threads: 20, smtp_connection_reuse: true },
                 updateStatus: { current_commit: '', current_tag: '', latest_commit: '', latest_tag: '', update_available: false, update_channel: 'stable', auto_update: false, is_systemd: false, is_docker: false },
                 schemaMismatch: { active: false, code_ver: 0, db_ver: 0 },
-                schemaBypassForm: { email: '', password: '' },
+                schemaBypassForm: { email: '', password: '', totp_code: '' },
                 schemaBypassing: false,
                 updateChecking: false,
                 updateInstalling: false,
@@ -358,6 +532,14 @@
                 sslGenerating: false,
                 apiKeys: [],
                 webhooks: [],
+                webhookDeliveries: [],
+                suppressions: [],
+                suppressionsTotal: 0,
+                suppressionSearch: '',
+                suppressionReasonFilter: '',
+                newSuppression: { email: '', reason: 'manual', details: '' },
+                lintResult: null,
+                lintLoading: false,
                 newlyCreatedKey: '',
                 webhookForm: { url: '', events_str: '*' },
                 confirmResetHistory: false,
@@ -403,7 +585,17 @@
                     automationLogs: false,
                     manageABVariants: false,
                     subscriberActivity: false,
-                    purgeQueue: false
+                    purgeQueue: false,
+                    campaignLint: false
+                },
+                sanitizeBlockHtml(raw, convertNewlines = false) {
+                    return sanitizeBlockHtml(raw, convertNewlines);
+                },
+                sanitizeUrl(url, allowImageData = false) {
+                    return sanitizeUrl(url, allowImageData);
+                },
+                sanitizeCssValue(val, fallback = '') {
+                    return sanitizeCssValue(val, fallback);
                 },
                 purgeOptionMarkFailed: false,
                 selectedSubscriberEmail: '',
@@ -627,7 +819,8 @@
                             }
                         });
 
-                        this.token = localStorage.getItem('polypress_token');
+                        localStorage.removeItem('polypress_token');
+                        this.token = null;
                         await this.loadGlobalConfig();
                         
                         const urlParams = new URLSearchParams(window.location.search);
@@ -669,38 +862,7 @@
                             window.history.replaceState({}, document.title, cleanUrl);
                         }
 
-                        // Look for OIDC tokens in URL query params or hash query params
-                        let oidcToken = null;
-                        if (urlParams.has('token')) {
-                            oidcToken = urlParams.get('token');
-                        } else {
-                            const hash = window.location.hash;
-                            if (hash.includes('?')) {
-                                const hashParams = new URLSearchParams(hash.split('?')[1]);
-                                if (hashParams.has('token')) {
-                                    oidcToken = hashParams.get('token');
-                                }
-                            }
-                        }
-                        if (oidcToken) {
-                            this.token = oidcToken;
-                            localStorage.setItem('polypress_token', oidcToken);
-                            // Clean url (remove token completely and reset hash to root)
-                            let cleanUrl = window.location.pathname;
-                            if (window.location.search) {
-                                const searchParams = new URLSearchParams(window.location.search);
-                                searchParams.delete('token');
-                                const remaining = searchParams.toString();
-                                if (remaining) {
-                                    cleanUrl += '?' + remaining;
-                                }
-                            }
-                            window.history.replaceState({}, document.title, cleanUrl);
-                        }
-                        
-                        if (this.token) {
-                            await this.verifySession();
-                        }
+                        await this.verifySession(true);
                         
                         // Periodic poller for active campaigns sending
                         setInterval(async () => {
@@ -733,9 +895,9 @@
                             throw new Error(err.detail || 'Setup onboarding failed');
                         }
                         
-                        const data = await res.json();
-                        this.token = data.access_token;
-                        localStorage.setItem('polypress_token', this.token);
+                        await res.json();
+                        this.token = null;
+                        localStorage.removeItem('polypress_token');
                         this.setupCompleted = true;
                         await this.verifySession();
                         this.showToast('PolyPress setup completed! Welcome aboard.');
@@ -807,8 +969,8 @@
                             this.totpForm.code = '';
                             this.showToast('2FA verification code required');
                         } else {
-                            this.token = data.access_token;
-                            localStorage.setItem('polypress_token', this.token);
+                            this.token = null;
+                            localStorage.removeItem('polypress_token');
                             this.loadingSession = true;
                             try {
                                 await this.verifySession();
@@ -848,9 +1010,9 @@
                             throw new Error(err.detail || 'Invalid 2FA code');
                         }
                         
-                        const data = await res.json();
-                        this.token = data.access_token;
-                        localStorage.setItem('polypress_token', this.token);
+                        await res.json();
+                        this.token = null;
+                        localStorage.removeItem('polypress_token');
                         this.totpRequired = false;
                         this.loadingSession = true;
                         try {
@@ -926,6 +1088,7 @@
                         this.totpSetup.secret = data.secret;
                         this.totpSetup.uri = data.uri;
                         this.totpSetup.code = '';
+                        this.totpSetup.current_password = '';
                         this.totpSetup.step = 2;
                         
                         // Render QR Code locally offline
@@ -955,12 +1118,15 @@
                             headers: this.getAuthHeaders(),
                             body: JSON.stringify({
                                 secret: this.totpSetup.secret,
-                                code: this.totpSetup.code
+                                code: this.totpSetup.code,
+                                current_password: this.totpSetup.current_password
                             })
                         });
                         if (res.ok) {
                             this.showToast('Two-Factor Authentication is active!');
                             this.user.totp_enabled = true;
+                            this.totpSetup.code = '';
+                            this.totpSetup.current_password = '';
                             this.totpSetup.step = 1;
                         } else {
                             const err = await res.json();
@@ -1296,11 +1462,8 @@
                                         html = compileBlocksToHtml(this.editorBlocks, this.tenant.email_footer_html);
                                     }
                                 }
-                                const mockHtml = html.replaceAll('{{confirm_url}}', 'https://newsletter.yourdomain.com/api/embed/confirm-optin/mock_token').replaceAll('{confirm_url}', 'https://newsletter.yourdomain.com/api/embed/confirm-optin/mock_token');
-                                const doc = iframe.contentDocument || iframe.contentWindow.document;
-                                doc.open();
-                                doc.write(mockHtml);
-                                doc.close();
+                                const mockHtml = sanitizeFullHtmlForPreview(html.replaceAll('{{confirm_url}}', 'https://newsletter.yourdomain.com/api/embed/confirm-optin/mock_token').replaceAll('{confirm_url}', 'https://newsletter.yourdomain.com/api/embed/confirm-optin/mock_token'));
+                                iframe.srcdoc = mockHtml;
                             }
                         }, 150);
                         return;
@@ -1309,12 +1472,19 @@
                     await this.saveCampaignDraft();
                     this.previewVariantId = this.activeEditorVariantId || 'A';
                     this.modals.campaignPreview = true;
-                    this.updatePreviewIframe();
+                    await this.updatePreviewIframe();
                     this.refreshIcons();
                 },
                 
-                updatePreviewIframe() {
-                    this.previewIframeSrc = `/api/campaigns/${this.editingCampaign.id}/preview?mock_name=${encodeURIComponent(this.mockPreviewFields.name)}&mock_email=${encodeURIComponent(this.mockPreviewFields.email)}&token=${encodeURIComponent(this.token)}&variant=${encodeURIComponent(this.previewVariantId)}&_t=${Date.now()}`;
+                async updatePreviewIframe() {
+                    if (!this.editingCampaign || !this.editingCampaign.id) return;
+                    const url = `/api/campaigns/${this.editingCampaign.id}/preview?mock_name=${encodeURIComponent(this.mockPreviewFields.name)}&mock_email=${encodeURIComponent(this.mockPreviewFields.email)}&variant=${encodeURIComponent(this.previewVariantId)}&_t=${Date.now()}`;
+                    try {
+                        const res = await fetch(url, { headers: this.getAuthHeaders(false) });
+                        const html = res.ok ? await res.text() : '<p style="padding:20px;color:#ef4444;">Failed to load preview.</p>';
+                        const iframe = document.getElementById('previewIframe');
+                        if (iframe) iframe.srcdoc = sanitizeFullHtmlForPreview(html);
+                    } catch (e) {}
                 },
                 
                 async fetchSslStatus() {
@@ -1384,7 +1554,34 @@
                         
                         const resHooks = await fetch('/api/developer/webhooks', { headers: this.getAuthHeaders() });
                         if (resHooks.ok) this.webhooks = await resHooks.json();
+
+                        await this.fetchWebhookDeliveries();
                     } catch(e) {}
+                },
+
+                async fetchWebhookDeliveries() {
+                    try {
+                        const res = await fetch('/api/developer/webhooks/deliveries?limit=25', { headers: this.getAuthHeaders() });
+                        if (res.ok) this.webhookDeliveries = await res.json();
+                    } catch(e) {}
+                },
+
+                async retryWebhookDelivery(deliveryId) {
+                    try {
+                        const res = await fetch(`/api/developer/webhooks/deliveries/${encodeURIComponent(deliveryId)}/retry`, {
+                            method: 'POST',
+                            headers: this.getAuthHeaders()
+                        });
+                        if (res.ok) {
+                            this.showToast('Webhook delivery queued for immediate retry');
+                            await this.fetchWebhookDeliveries();
+                        } else {
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(err.detail || 'Retry failed', 'error');
+                        }
+                    } catch(e) {
+                        this.showToast(e.message, 'error');
+                    }
                 },
                 
                 async generateApiKey() {
@@ -1482,20 +1679,41 @@
                     }
                 },
                 
-                handleLogout() {
+                async handleLogout(silent = false) {
+                    if (this.diagnosticsIntervalId) {
+                        clearInterval(this.diagnosticsIntervalId);
+                        this.diagnosticsIntervalId = null;
+                    }
+                    if (this.chartTimeoutId) {
+                        clearTimeout(this.chartTimeoutId);
+                        this.chartTimeoutId = null;
+                    }
+                    if (this.reportsChartTimeoutId) {
+                        clearTimeout(this.reportsChartTimeoutId);
+                        this.reportsChartTimeoutId = null;
+                    }
                     localStorage.removeItem('polypress_token');
                     this.token = null;
                     this.authenticated = false;
                     this.user = {};
                     this.tenant = {};
                     this.loginForm = { email: '', password: '' };
-                    this.showToast('Signed out successfully.');
+                    this.schemaBypassForm = { email: '', password: '', totp_code: '' };
+                    if (!silent) {
+                        try {
+                            await fetch('/api/auth/logout', {
+                                method: 'POST',
+                                headers: { 'X-Requested-With': 'PolyPress-SPA' }
+                            });
+                        } catch (e) {}
+                        this.showToast('Signed out successfully.');
+                    }
                 },
                 
-                async verifySession() {
+                async verifySession(silent = false) {
                     try {
                         const res = await fetch('/api/auth/me', {
-                            headers: { 'Authorization': `Bearer ${this.token}` }
+                            headers: this.getAuthHeaders(false)
                         });
                         
                         if (!res.ok) throw new Error('Session expired');
@@ -1504,7 +1722,7 @@
                         this.user = data;
                         this.authenticated = true;
                     } catch(e) {
-                        this.handleLogout();
+                        await this.handleLogout(silent);
                         return;
                     }
                         
@@ -1526,7 +1744,7 @@
                         // Fetch accessible tenants (accessible to all logged-in users)
                         try {
                             const endpoint = (this.user && this.user.role === 'super_admin') ? '/api/tenants' : '/api/tenants/accessible';
-                            const tenantsRes = await fetch(endpoint, { headers: { 'Authorization': `Bearer ${this.token}` } });
+                            const tenantsRes = await fetch(endpoint, { headers: this.getAuthHeaders(false) });
                             if (tenantsRes.ok) {
                                 this.tenants = await tenantsRes.json();
                             }
@@ -1584,11 +1802,13 @@
                     }
                 },
                 
-                getAuthHeaders() {
+                getAuthHeaders(includeJson = true) {
                     const headers = {
-                        'Authorization': `Bearer ${this.token}`,
-                        'Content-Type': 'application/json'
+                        'X-Requested-With': 'PolyPress-SPA'
                     };
+                    if (includeJson) {
+                        headers['Content-Type'] = 'application/json';
+                    }
                     if (this.user && (this.user.role !== 'super_admin' || !this.hostAdminMode) && this.activeTenantId) {
                         headers['X-PolyPress-Tenant-Id'] = String(this.activeTenantId);
                     }
@@ -1828,7 +2048,7 @@
                 // Profile Settings Actions
                 openProfileModal() {
                     this.profileForm = { name: this.user.name, current_password: '', password: '' };
-                    this.totpSetup.step = 1;
+                    this.totpSetup = { secret: '', uri: '', code: '', current_password: '', step: 1 };
                     this.profileModalOpen = true;
                     this.refreshIcons();
                 },
@@ -1852,8 +2072,14 @@
                         });
                         
                         if (res.ok) {
+                            const data = await res.json().catch(() => ({}));
+                            if (data && data.access_token && this.token) {
+                                this.token = data.access_token;
+                            }
                             this.showToast('Profile updated successfully');
                             this.user.name = this.profileForm.name;
+                            this.profileForm.current_password = '';
+                            this.profileForm.password = '';
                             this.profileModalOpen = false;
                         } else {
                             const err = await res.json().catch(() => ({}));
@@ -2526,9 +2752,7 @@
                         this.showToast('Uploading system snapshot...', 'info');
                         const res = await fetch('/api/admin/backups/restore', {
                             method: 'POST',
-                            headers: {
-                                'Authorization': this.getAuthHeaders()['Authorization']
-                            },
+                            headers: this.getAuthHeaders(false),
                             body: formData
                         });
                         if (res.ok) {
@@ -2696,13 +2920,68 @@
                             this.showToast('Settings saved successfully');
                             await this.fetchTenant();
                         } else {
-                            throw new Error('Save error');
+                            const err = await res.json().catch(() => ({}));
+                            throw new Error(err.detail || 'Save error');
                         }
                     } catch(e) {
                         this.showToast(e.message, 'error');
                     }
                 },
                 
+                async fetchSuppressions() {
+                    try {
+                        const params = new URLSearchParams();
+                        if (this.suppressionSearch) params.set('search', this.suppressionSearch);
+                        if (this.suppressionReasonFilter) params.set('reason', this.suppressionReasonFilter);
+                        const qs = params.toString();
+                        const res = await fetch('/api/tenants/my/suppressions' + (qs ? '?' + qs : ''), { headers: this.getAuthHeaders() });
+                        if (res.ok) {
+                            const data = await res.json();
+                            this.suppressions = data.suppressions || [];
+                            this.suppressionsTotal = data.total || 0;
+                            this.refreshIcons();
+                        }
+                    } catch(e) {}
+                },
+
+                async addSuppressionEntry() {
+                    if (!this.newSuppression.email || !this.newSuppression.email.includes('@')) {
+                        this.showToast('Valid email address required', 'error');
+                        return;
+                    }
+                    try {
+                        const res = await fetch('/api/tenants/my/suppressions', {
+                            method: 'POST',
+                            headers: this.getAuthHeaders(),
+                            body: JSON.stringify(this.newSuppression)
+                        });
+                        if (res.ok) {
+                            this.newSuppression = { email: '', reason: 'manual', details: '' };
+                            this.showToast('Email added to tenant suppression list');
+                            await this.fetchSuppressions();
+                        } else {
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(err.detail || 'Failed to add suppression', 'error');
+                        }
+                    } catch(e) {
+                        this.showToast(e.message, 'error');
+                    }
+                },
+
+                async deleteSuppressionEntry(id) {
+                    if (!await this.askConfirm('Remove this email from the tenant global suppression list? Note: hard-bounced or complained addresses may fail again if re-mailed.', 'Remove Suppression Entry', true)) return;
+                    try {
+                        const res = await fetch(`/api/tenants/my/suppressions/${id}`, {
+                            method: 'DELETE',
+                            headers: this.getAuthHeaders()
+                        });
+                        if (res.ok) {
+                            this.showToast('Suppression entry removed');
+                            await this.fetchSuppressions();
+                        }
+                    } catch(e) {}
+                },
+
                 async rotateWebhookToken() {
                     try {
                         const res = await fetch('/api/tenants/my/rotate-webhook-token', {
@@ -2802,6 +3081,7 @@
                         if (!this.detectedPublicIp) this.fetchDetectedIp();
                         this.fetchOutboxQueue();
                         this.fetchDeveloperConsole();
+                        this.fetchSuppressions();
                         this.runDnsDiagnostics();
                         this.fetchDeliveryDiagnostics();
                         this.diagnosticsIntervalId = setInterval(() => {
@@ -3458,9 +3738,10 @@
                         const res = await fetch(url, {
                             headers: this.getAuthHeaders()
                         });
+                        if (!res.ok) return;
                         const data = await res.json();
-                        this.subscribers = data.subscribers;
-                        this.subscribersCount = data.total;
+                        this.subscribers = Array.isArray(data.subscribers) ? data.subscribers : [];
+                        this.subscribersCount = Number(data.total || 0);
                         this.refreshIcons();
                     } catch(e) {}
                 },
@@ -3614,12 +3895,9 @@
                     formData.append('file', file);
                     
                     try {
-                        const csvHeaders = { 'Authorization': `Bearer ${this.token}` };
-                        const activeTenantHdr = this.getAuthHeaders()['X-PolyPress-Tenant-Id'];
-                        if (activeTenantHdr) csvHeaders['X-PolyPress-Tenant-Id'] = activeTenantHdr;
                         const res = await fetch(`/api/lists/${this.csvListTarget.id}/parse-headers?delimiter=${encodeURIComponent(this.csvDelimiter)}`, {
                             method: 'POST',
-                            headers: csvHeaders,
+                            headers: this.getAuthHeaders(false),
                             body: formData
                         });
                         
@@ -3715,19 +3993,17 @@
                     formData.append('delimiter', this.csvDelimiter);
                     
                     try {
-                        const csvHeaders = { 'Authorization': `Bearer ${this.token}` };
-                        const activeTenantHdr = this.getAuthHeaders()['X-PolyPress-Tenant-Id'];
-                        if (activeTenantHdr) csvHeaders['X-PolyPress-Tenant-Id'] = activeTenantHdr;
                         const res = await fetch(`/api/lists/${this.csvListTarget.id}/import`, {
                             method: 'POST',
-                            headers: csvHeaders,
+                            headers: this.getAuthHeaders(false),
                             body: formData
                         });
                         
                         if (!res.ok) throw new Error('Import execution failed');
                         
                         const data = await res.json();
-                        this.showToast(`Import finished! Added/updated: ${data.imported}. Skipped: ${data.skipped}`);
+                        const supMsg = data.suppressed ? ` Suppressed: ${data.suppressed}` : '';
+                        this.showToast(`Import finished! Added/updated: ${data.imported}. Skipped: ${data.skipped}.${supMsg}`);
                         this.modals.csvImport = false;
                         await this.fetchLists();
                         if (this.listSelected === this.csvListTarget.id) {
@@ -4140,9 +4416,66 @@
                     } catch(e) {}
                 },
                 
+                async runCampaignLint(checkLinks = false) {
+                    if (!this.editingCampaign || !this.editingCampaign.id) return;
+                    this.lintLoading = true;
+                    try {
+                        if (!this.isEditingOptIn && !this.isEditingFooter) {
+                            const currentId = this.activeEditorVariantId || 'A';
+                            let currentHtml = '';
+                            if (this.getEditorIsCustomHtml()) {
+                                currentHtml = this.getEditorCustomHtmlString();
+                            } else {
+                                currentHtml = compileBlocksToHtml(this.editorBlocks, this.tenant.email_footer_html);
+                            }
+                            if (currentId === 'A') {
+                                this.editingCampaign.body_html = currentHtml;
+                            } else {
+                                const variant = (this.editingCampaign.ab_variants || []).find(v => v.id === currentId);
+                                if (variant) variant.body_html = currentHtml;
+                            }
+                        }
+                        const res = await fetch(`/api/campaigns/${this.editingCampaign.id}/lint`, {
+                            method: 'POST',
+                            headers: this.getAuthHeaders(),
+                            body: JSON.stringify({
+                                check_links: !!checkLinks,
+                                subject: this.editingCampaign.subject,
+                                preheader: this.editingCampaign.preheader,
+                                is_custom_html: !!this.editingCampaign.is_custom_html,
+                                body_html: this.editingCampaign.body_html,
+                                custom_html: this.editingCampaign.custom_html,
+                                ab_testing_enabled: !!this.editingCampaign.ab_testing_enabled,
+                                ab_variants: this.editingCampaign.ab_variants,
+                                list_ids: this.editingCampaign.list_ids,
+                            })
+                        });
+                        if (res.ok) {
+                            this.lintResult = await res.json();
+                        } else {
+                            const err = await res.json().catch(() => ({}));
+                            this.showToast(err.detail || 'Deliverability check failed', 'error');
+                        }
+                    } catch (e) {
+                        this.showToast(e.message, 'error');
+                    } finally {
+                        this.lintLoading = false;
+                        this.refreshIcons();
+                    }
+                },
+
+                async openLintModal() {
+                    this.lintResult = null;
+                    this.modals.campaignLint = true;
+                    this.refreshIcons();
+                    await this.runCampaignLint(false);
+                },
+
                 openLaunchModal() {
+                    this.lintResult = null;
                     this.modals.confirmLaunch = true;
                     this.refreshIcons();
+                    this.runCampaignLint(false);
                 },
 
                 openSendTestModal() {
@@ -4346,7 +4679,7 @@
                                 const iframe = document.getElementById('clickMapIframe');
                                 if (!iframe) return;
                                 
-                                iframe.srcdoc = this.clickMapHtml || '<p style="color:#000; padding:20px;">No HTML template available.</p>';
+                                iframe.srcdoc = sanitizeFullHtmlForPreview(this.clickMapHtml || '<p style="color:#000; padding:20px;">No HTML template available.</p>');
                                 iframe.onload = () => {
                                     const doc = iframe.contentDocument || iframe.contentWindow.document;
                                     if (!doc) return;
@@ -4765,9 +5098,7 @@
                     try {
                         const res = await fetch('/api/auth/branding/logo', {
                             method: 'POST',
-                            headers: {
-                                'Authorization': `Bearer ${this.token}`
-                            },
+                            headers: this.getAuthHeaders(false),
                             body: formData
                         });
                         
@@ -4794,9 +5125,7 @@
                     try {
                         const res = await fetch('/api/auth/branding/logo/reset', {
                             method: 'POST',
-                            headers: {
-                                'Authorization': `Bearer ${this.token}`
-                            }
+                            headers: this.getAuthHeaders(false)
                         });
                         
                         if (res.ok) {
@@ -4848,7 +5177,7 @@
                             const data = await res.json();
                             if (data.backups && data.backups.length > 0) {
                                 const latest = data.backups[0].filename;
-                                window.location.href = `/api/admin/backups/download/${latest}?token=${this.token}`;
+                                window.location.href = `/api/admin/backups/download/${encodeURIComponent(latest)}`;
                                 this.showToast('Backup download started.');
                             } else {
                                 this.showToast('Failed to retrieve backup file details.', 'error');
@@ -4872,6 +5201,7 @@
                             this.confirmResetAll = false;
                             this.showToast('Program reset complete. Redirecting to setup...');
                             localStorage.removeItem('polypress_token');
+                            this.token = null;
                             setTimeout(() => {
                                 window.location.reload();
                             }, 1000);
@@ -4894,8 +5224,8 @@
                     }
                     this.editingCampaign = fullCampaign;
                     this.previewVariantId = 'A';
-                    this.previewIframeSrc = `/api/campaigns/${fullCampaign.id}/preview?mock_name=${encodeURIComponent(this.mockPreviewFields.name)}&mock_email=${encodeURIComponent(this.mockPreviewFields.email)}&token=${encodeURIComponent(this.token)}&_t=${Date.now()}`;
                     this.modals.campaignPreview = true;
+                    await this.updatePreviewIframe();
                     this.refreshIcons();
                 },
 

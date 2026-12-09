@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1
 ENV PORT=8000
 ENV PYTHONPATH=/app/backend
 ENV POLYPRESS_DOCKER=1
-ENV FORWARDED_ALLOW_IPS="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+ENV FORWARDED_ALLOW_IPS="127.0.0.1,::1"
 
 ARG POLYPRESS_VERSION=""
 ARG POLYPRESS_COMMIT=""
@@ -31,11 +31,18 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Copy the rest of the application code
 COPY . /app
 
+# Run as non-root user (UID 1000) and ensure writable runtime directories exist
+RUN adduser -D -u 1000 polypress && \
+    mkdir -p /app/data /app/backups /app/certs /app/branding && \
+    chown -R polypress:polypress /app
+
 # Expose port 8000
 EXPOSE 8000
 
 # Define persistent storage locations
 VOLUME ["/app/data", "/app/backups", "/app/certs", "/app/branding"]
+
+USER polypress
 
 # Start Uvicorn when the container starts (respects FORWARDED_ALLOW_IPS env var safely)
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--proxy-headers"]

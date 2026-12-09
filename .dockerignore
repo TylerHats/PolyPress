@@ -12,10 +12,15 @@ __pycache__
 *.db-wal
 backend/*.db
 backend/*.db-*
-backend/.polypress_secret
+backend/polypress*.db*
+backend/.polypress_*
+**/.polypress_*
+*.key
+*.pem
 data/
 backups/
 certs/
 branding/custom_*
 tests/
+backend/tests/
 

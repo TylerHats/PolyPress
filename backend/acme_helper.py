@@ -2,6 +2,7 @@ import os
 import json
 import base64
 import hashlib
+import threading
 import time
 import requests
 import logging
@@ -17,9 +18,23 @@ logger = logging.getLogger("acme_helper")
 ACME_STAGING_DIR = "https://acme-staging-v02.api.letsencrypt.org/directory"
 ACME_PROD_DIR = "https://acme-v02.api.letsencrypt.org/directory"
 
-# In-memory challenge token dictionary for FastAPI to intercept
+# In-memory challenge token dictionary and concurrency lock for FastAPI ACME flow
 active_challenges = {}
 acme_log_buffer = []
+acme_lock = threading.Lock()
+
+
+def _write_private_key_0600(key_path: str, pem_bytes: bytes) -> None:
+    os.makedirs(os.path.dirname(key_path), exist_ok=True)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(pem_bytes)
+    finally:
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
 
 def log_progress(msg: str):
     timestamp = datetime.now().strftime("%H:%M:%S")
@@ -47,16 +62,19 @@ class ACMEClient:
             log_progress("Loading existing ACME account key...")
             with open(key_path, "rb") as f:
                 self.account_key = serialization.load_pem_private_key(f.read(), password=None)
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError:
+                pass
         else:
             log_progress("Generating new ACME account key...")
-            os.makedirs(os.path.dirname(key_path), exist_ok=True)
             self.account_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            with open(key_path, "wb") as f:
-                f.write(self.account_key.private_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PrivateFormat.TraditionalOpenSSL,
-                    encryption_algorithm=serialization.NoEncryption()
-                ))
+            pem_bytes = self.account_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption()
+            )
+            _write_private_key_0600(key_path, pem_bytes)
         return self.account_key
 
     def fetch_directory(self):
@@ -163,11 +181,15 @@ class ACMEClient:
             raise Exception(f"Order creation failed: [{res.status_code}] {res.text}")
             
         order_data = res.json()
+        order_status_url = res.headers.get("Location")
         auth_urls = order_data.get("authorizations", [])
         finalize_url = order_data.get("finalize")
         
         # 3. Resolve challenges (HTTP-01)
         challenge_found = False
+        challenge_url = None
+        token = None
+        selected_auth_url = None
         for auth_url in auth_urls:
             log_progress(f"Fetching authorization challenges from: {auth_url}...")
             auth_res = self.send_signed_request(auth_url, None) # POST-as-GET
@@ -179,80 +201,104 @@ class ACMEClient:
                 if chal.get("type") == "http-01":
                     challenge_url = chal.get("url")
                     token = chal.get("token")
+                    selected_auth_url = auth_url
                     challenge_found = True
                     break
             if challenge_found:
                 break
                 
-        if not challenge_found:
+        if not challenge_found or not token or not challenge_url:
             raise Exception("No HTTP-01 challenge offered by ACME provider.")
             
-        # 4. Map challenge token for FastAPI dynamically
+        # 4. Map challenge token for FastAPI dynamically and always clean up in finally
         thumbprint = self.get_key_thumbprint()
         key_authorization = f"{token}.{thumbprint}"
         active_challenges[token] = key_authorization
         log_progress(f"Mapped ACME challenge token: {token} -> serving key authorization.")
-        
-        # 5. Tell Let's Encrypt to verify
-        log_progress("Signaling ACME provider to trigger HTTP-01 check...")
-        chal_res = self.send_signed_request(challenge_url, {})
-        if chal_res.status_code != 200:
-            active_challenges.pop(token, None)
-            raise Exception(f"Challenge trigger failure: [{chal_res.status_code}] {chal_res.text}")
-            
-        # 6. Poll for success
-        log_progress("Polling authorization status...")
+
         authorized = False
-        for attempt in range(12): # Poll up to 60 seconds
-            time.sleep(5)
-            auth_res = self.send_signed_request(auth_url, None)
-            auth_res.raise_for_status()
-            auth_status = auth_res.json().get("status")
-            log_progress(f"Authorization status check {attempt + 1}: {auth_status}")
-            if auth_status == "valid":
-                authorized = True
-                break
-            elif auth_status in ["invalid", "revoked"]:
-                raise Exception("ACME authorization verification failed. Please check port 80 accessibility.")
+        try:
+            # 5. Tell Let's Encrypt to verify
+            log_progress("Signaling ACME provider to trigger HTTP-01 check...")
+            chal_res = self.send_signed_request(challenge_url, {})
+            if chal_res.status_code not in (200, 202):
+                raise Exception(f"Challenge trigger failure: [{chal_res.status_code}] {chal_res.text}")
                 
-        # Clean challenge map
-        active_challenges.pop(token, None)
+            # 6. Poll for success
+            log_progress("Polling authorization status...")
+            for attempt in range(12): # Poll up to 60 seconds
+                time.sleep(5)
+                auth_res = self.send_signed_request(selected_auth_url, None)
+                auth_res.raise_for_status()
+                auth_status = auth_res.json().get("status")
+                log_progress(f"Authorization status check {attempt + 1}: {auth_status}")
+                if auth_status == "valid":
+                    authorized = True
+                    break
+                elif auth_status in ["invalid", "revoked"]:
+                    raise Exception("ACME authorization verification failed. Please check port 80 accessibility.")
+        finally:
+            active_challenges.pop(token, None)
         
         if not authorized:
             raise Exception("ACME authorization timed out.")
             
         log_progress("Domain verified successfully!")
         
-        # 7. Generate Domain Keys
+        # 7. Generate Domain Keys (restrictive 0o600 permissions)
         domain_key_path = os.path.join(cert_dir, "privkey.pem")
         log_progress("Generating RSA domain private key...")
         domain_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        with open(domain_key_path, "wb") as f:
-            f.write(domain_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.TraditionalOpenSSL,
-                encryption_algorithm=serialization.NoEncryption()
-            ))
+        domain_pem = domain_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption()
+        )
+        _write_private_key_0600(domain_key_path, domain_pem)
             
-        # 8. Sign CSR
+        # 8. Sign CSR with SubjectAlternativeName extension (required by ACME / TLS clients)
         log_progress("Signing Certificate Signing Request (CSR)...")
-        csr = x509.CertificateSigningRequestBuilder().subject_name(x509.Name([
-            x509.NameAttribute(NameOID.COMMON_NAME, self.domain)
-        ])).sign(domain_key, hashes.SHA256())
+        csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, self.domain)]))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(self.domain)]), critical=False)
+            .sign(domain_key, hashes.SHA256())
+        )
         csr_der = csr.public_bytes(serialization.Encoding.DER)
         
-        # 9. Finalize Order
+        # 9. Finalize Order (with RFC 8555 'processing' order polling)
         finalize_payload = {
             "csr": b64_url_encode(csr_der)
         }
         log_progress("Sending finalization request...")
         fin_res = self.send_signed_request(finalize_url, finalize_payload)
-        if fin_res.status_code != 200:
+        if fin_res.status_code not in (200, 201, 202):
             raise Exception(f"Finalization failed: [{fin_res.status_code}] {fin_res.text}")
             
         fin_data = fin_res.json()
+        order_poll_url = fin_res.headers.get("Location") or order_status_url
         certificate_url = fin_data.get("certificate")
-        
+        order_status = fin_data.get("status")
+
+        poll_attempts = 0
+        while not certificate_url and order_status in ("pending", "processing", "ready") and poll_attempts < 15:
+            if not order_poll_url:
+                break
+            poll_attempts += 1
+            time.sleep(2)
+            ord_res = self.send_signed_request(order_poll_url, None)
+            if ord_res.status_code not in (200, 201):
+                raise Exception(f"Order polling failed: [{ord_res.status_code}] {ord_res.text}")
+            ord_data = ord_res.json()
+            order_status = ord_data.get("status")
+            certificate_url = ord_data.get("certificate")
+            log_progress(f"Order finalization poll {poll_attempts}: {order_status}")
+            if order_status == "invalid":
+                raise Exception(f"ACME order became invalid during finalization: {ord_res.text}")
+
+        if not certificate_url:
+            raise Exception(f"ACME order did not return a certificate URL (status={order_status}).")
+            
         # 10. Fetch Certificate
         log_progress("Fetching certificate chain...")
         cert_res = self.send_signed_request(certificate_url, None)
@@ -261,7 +307,7 @@ class ACMEClient:
             
         # 11. Save Certificate
         cert_chain_path = os.path.join(cert_dir, "fullchain.pem")
-        with open(cert_chain_path, "w") as f:
+        with open(cert_chain_path, "w", encoding="utf-8") as f:
             f.write(cert_res.text)
             
         log_progress("==============================================")

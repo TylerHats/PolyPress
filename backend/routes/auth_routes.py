@@ -6,9 +6,11 @@ import secrets
 import hmac
 import jwt
 from datetime import datetime, timedelta
+from typing import Optional
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 import database as db_mod
-from database import get_db, User, GlobalSettings, Tenant
+from database import get_db, User, GlobalSettings, Tenant, utcnow
 import auth
 import urllib.parse
 from routes.tenant_routes import generate_dkim_keypair
@@ -17,6 +19,9 @@ from security_utils import (
     totp_rate_limiter,
     password_reset_rate_limiter,
     check_and_record_totp_step,
+    is_safe_mail_host,
+    is_safe_outbound_url,
+    safe_http_request,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -27,7 +32,7 @@ def get_setup_status(db: Session = Depends(get_db)):
     return {"setup_completed": num_users > 0}
 
 @router.post("/setup")
-def run_setup(payload: dict, db: Session = Depends(get_db)):
+def run_setup(payload: dict, request: Request, response: Response, db: Session = Depends(get_db)):
     num_users = db.query(User).count()
     if num_users > 0:
         raise HTTPException(status_code=400, detail="Setup has already been completed")
@@ -39,6 +44,13 @@ def run_setup(payload: dict, db: Session = Depends(get_db)):
     
     if not admin_email or not admin_password:
         raise HTTPException(status_code=400, detail="Administrator email and password required")
+
+    for field_name in ("smtp_host", "imap_host"):
+        host_val = (payload.get(field_name) or "").strip()
+        if host_val:
+            is_safe, reason = is_safe_mail_host(host_val)
+            if not is_safe:
+                raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {reason}")
         
     domain = admin_email.split("@")[-1]
     tenant_name = payload.get("tenant_name")
@@ -118,7 +130,8 @@ def run_setup(payload: dict, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(admin)
     
-    token = auth.create_access_token({"sub": admin.email})
+    token = auth.create_user_access_token(admin)
+    auth.set_auth_cookie(response, token, request)
     return {
         "status": "success",
         "access_token": token,
@@ -128,7 +141,7 @@ def run_setup(payload: dict, db: Session = Depends(get_db)):
     }
 
 @router.post("/login")
-def login(payload: dict, request: Request, db: Session = Depends(get_db)):
+def login(payload: dict, request: Request, response: Response, db: Session = Depends(get_db)):
     email = payload.get("email")
     password = payload.get("password")
     
@@ -139,26 +152,21 @@ def login(payload: dict, request: Request, db: Session = Depends(get_db)):
     email_norm = str(email).strip().lower()
     if (
         not login_rate_limiter.check_and_record(f"login:{client_ip}:{email_norm}", 15, 60)
+        or not login_rate_limiter.check_and_record(f"login_acct:{email_norm}", 20, 300)
         or not login_rate_limiter.check_and_record(f"login_ip:{client_ip}", 60, 60)
     ):
         raise HTTPException(status_code=429, detail="Too many login attempts. Please wait a minute and try again.")
         
-    user = db.query(User).filter(User.email == email, User.is_active == True).first()
-    if not user:
-        from sqlalchemy import func
-        user = db.query(User).filter(func.lower(User.email) == email_norm, User.is_active == True).first()
-    if not user:
+    user = db.query(User).filter(func.lower(User.email) == email_norm, User.is_active == True).first()
+    if not user or user.auth_type != "local" or not user.password_hash:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-        
+
+    if not auth.verify_password(password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
     settings = db.query(GlobalSettings).first()
     if settings and not settings.local_login_enabled and user.role != "super_admin":
-        raise HTTPException(status_code=400, detail="Standard password login is disabled. Please use OIDC (SSO).")
-        
-    if user.auth_type == "oidc":
-        raise HTTPException(status_code=400, detail="This account is configured for OIDC (SSO) authentication only")
-        
-    if not user.password_hash or not auth.verify_password(password, user.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+        raise HTTPException(status_code=403, detail="Standard password login is disabled. Please use OIDC (SSO).")
         
     if user.totp_enabled:
         challenge_token = auth.create_totp_challenge_token(user.email)
@@ -168,7 +176,8 @@ def login(payload: dict, request: Request, db: Session = Depends(get_db)):
             "challenge_token": challenge_token,
         }
         
-    token = auth.create_access_token({"sub": user.email})
+    token = auth.create_user_access_token(user)
+    auth.set_auth_cookie(response, token, request)
     return {
         "status": "success",
         "access_token": token,
@@ -178,7 +187,7 @@ def login(payload: dict, request: Request, db: Session = Depends(get_db)):
     }
 
 @router.post("/totp-verify")
-def totp_verify(payload: dict, request: Request, db: Session = Depends(get_db)):
+def totp_verify(payload: dict, request: Request, response: Response, db: Session = Depends(get_db)):
     challenge_token = payload.get("challenge_token")
     code = payload.get("code")
     
@@ -190,10 +199,13 @@ def totp_verify(payload: dict, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid or expired 2FA challenge")
 
     client_ip = request.client.host if request.client else "unknown"
-    if not totp_rate_limiter.check_and_record(f"totp:{client_ip}:{verified_email.lower()}", 10, 60):
+    if (
+        not totp_rate_limiter.check_and_record(f"totp:{client_ip}:{verified_email.lower()}", 10, 60)
+        or not totp_rate_limiter.check_and_record(f"totp_acct:{verified_email.lower()}", 15, 300)
+    ):
         raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait a minute.")
         
-    user = db.query(User).filter(User.email == verified_email, User.is_active == True).first()
+    user = db.query(User).filter(func.lower(User.email) == verified_email.strip().lower(), User.is_active == True).first()
     if not user or not user.totp_enabled or not user.totp_secret:
         raise HTTPException(status_code=400, detail="Invalid verification request")
         
@@ -204,7 +216,8 @@ def totp_verify(payload: dict, request: Request, db: Session = Depends(get_db)):
     if not check_and_record_totp_step(user.id, matched_step):
         raise HTTPException(status_code=401, detail="TOTP code has already been used. Please wait for the next code.")
         
-    token = auth.create_access_token({"sub": user.email})
+    token = auth.create_user_access_token(user)
+    auth.set_auth_cookie(response, token, request)
     return {
         "status": "success",
         "access_token": token,
@@ -213,20 +226,63 @@ def totp_verify(payload: dict, request: Request, db: Session = Depends(get_db)):
         "tenant_id": user.tenant_id
     }
 
+
+@router.post("/logout")
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    has_auth_header = bool(request.headers.get("authorization"))
+    has_csrf_header = bool(request.headers.get("x-requested-with"))
+    if request.cookies.get("polypress_session") and not has_auth_header and not has_csrf_header:
+        raise HTTPException(status_code=403, detail="Missing X-Requested-With header for cookie logout")
+
+    raw_token = None
+    auth_hdr = request.headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        raw_token = auth_hdr[7:].strip()
+    elif request.cookies.get("polypress_session"):
+        raw_token = request.cookies.get("polypress_session")
+
+    if raw_token:
+        try:
+            payload = jwt.decode(raw_token, auth.SECRET_KEY, algorithms=[auth.ALGORITHM])
+            email_sub = (payload.get("sub") or "").strip().lower()
+            if email_sub and payload.get("purpose") == "access":
+                user = db.query(User).filter(func.lower(User.email) == email_sub).first()
+                if user:
+                    user.token_version = (user.token_version or 1) + 1
+                    db.commit()
+        except Exception:
+            pass
+
+    auth.clear_auth_cookie(response)
+    return {"detail": "Logged out"}
+
 @router.post("/totp/setup")
 def totp_setup(current_user: User = Depends(auth.get_current_user)):
+    if current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="2FA is already enabled on this account")
     secret = auth.generate_totp_secret()
     label = f"PolyPress:{current_user.email}"
     uri = f"otpauth://totp/{urllib.parse.quote(label)}?secret={secret}&issuer=PolyPress"
     return {"secret": secret, "uri": uri}
 
 @router.post("/totp/enable")
-def totp_enable(payload: dict, current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def totp_enable(payload: dict, request: Request, current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    if current_user.totp_enabled:
+        raise HTTPException(status_code=400, detail="2FA is already enabled. Disable existing 2FA first.")
+
     secret = payload.get("secret")
     code = payload.get("code")
-    
     if not secret or not code:
         raise HTTPException(status_code=400, detail="Secret and verification code required")
+
+    if current_user.auth_type == "local":
+        current_password = payload.get("current_password")
+        if not current_password or not current_user.password_hash or not auth.verify_password(str(current_password), current_user.password_hash):
+            raise HTTPException(status_code=401, detail="Current password verification required to enable 2FA")
+
+    client_ip = request.client.host if request.client else "unknown"
+    if not totp_rate_limiter.check_and_record(f"totp_enable:{current_user.id}:{client_ip}", 10, 60):
+        raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait a minute.")
         
     matched_step = auth.verify_totp_with_step(secret, code)
     if matched_step is None:
@@ -240,11 +296,20 @@ def totp_enable(payload: dict, current_user: User = Depends(auth.get_current_use
     return {"detail": "TOTP 2FA enabled successfully"}
 
 @router.post("/totp/disable")
-def totp_disable(payload: dict, current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def totp_disable(payload: dict, request: Request, current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+    if not current_user.totp_enabled or not current_user.totp_secret:
+        raise HTTPException(status_code=400, detail="TOTP 2FA is not enabled on this account")
+
     code = payload.get("code")
-    
     if not code:
         raise HTTPException(status_code=400, detail="Verification code required")
+
+    client_ip = request.client.host if request.client else "unknown"
+    if (
+        not totp_rate_limiter.check_and_record(f"totp_disable:{current_user.id}", 10, 60)
+        or not totp_rate_limiter.check_and_record(f"totp_disable_ip:{client_ip}", 20, 60)
+    ):
+        raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait a minute.")
         
     matched_step = auth.verify_totp_with_step(current_user.totp_secret, code)
     if matched_step is None:
@@ -281,11 +346,14 @@ def get_oidc_url(request: Request, response: Response, db: Session = Depends(get
         raise HTTPException(status_code=400, detail="OIDC login is disabled")
         
     try:
-        config_url = f"{settings.oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
-        res = requests.get(config_url, timeout=5)
+        config_url = f"{(settings.oidc_issuer or '').rstrip('/')}/.well-known/openid-configuration"
+        res = safe_http_request(requests.get, config_url, timeout=5.0, allow_redirects=True, stream=False)
         res.raise_for_status()
         openid_config = res.json()
         auth_endpoint = openid_config["authorization_endpoint"]
+        is_auth_safe, auth_reason = is_safe_outbound_url(auth_endpoint)
+        if not is_auth_safe:
+            raise HTTPException(status_code=400, detail=f"Unsafe OIDC authorization endpoint: {auth_reason}")
         
         public_url = settings.public_url or "http://localhost:8000"
         redirect_uri = settings.oidc_redirect_url or f"{public_url.rstrip('/')}/api/auth/oidc/callback"
@@ -296,7 +364,7 @@ def get_oidc_url(request: Request, response: Response, db: Session = Depends(get
             expires_delta=timedelta(minutes=10),
             purpose="oidc_state",
         )
-        is_https = (request.url.scheme == "https") or (request.headers.get("x-forwarded-proto") == "https")
+        is_https = (request.url.scheme == "https")
         response.set_cookie(
             key="polypress_oidc_state",
             value=state_nonce,
@@ -316,30 +384,52 @@ def get_oidc_url(request: Request, response: Response, db: Session = Depends(get
             f"state={urllib.parse.quote(state_token, safe='')}"
         )
         return {"url": login_url}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch OIDC configuration: {str(e)}")
 
 @router.get("/oidc/callback")
-def oidc_callback(request: Request, code: str = Query(...), state: str = Query(None), db: Session = Depends(get_db)):
+def oidc_callback(
+    request: Request,
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
     settings = db.query(GlobalSettings).first()
     if not settings or not settings.oidc_enabled:
         return RedirectResponse(url="/#/login?error=OIDC_disabled")
 
     cookie_nonce = request.cookies.get("polypress_oidc_state")
     if not state or not cookie_nonce:
-        return RedirectResponse(url="/#/login?error=invalid_oidc_state")
+        resp = RedirectResponse(url="/#/login?error=invalid_oidc_state")
+        resp.delete_cookie("polypress_oidc_state", path="/")
+        return resp
 
     try:
         state_payload = jwt.decode(state, auth.SECRET_KEY, algorithms=[auth.ALGORITHM])
         token_nonce = state_payload.get("nonce")
         if state_payload.get("purpose") != "oidc_state" or not token_nonce or not hmac.compare_digest(str(cookie_nonce), str(token_nonce)):
-            return RedirectResponse(url="/#/login?error=invalid_oidc_state")
+            resp = RedirectResponse(url="/#/login?error=invalid_oidc_state")
+            resp.delete_cookie("polypress_oidc_state", path="/")
+            return resp
     except jwt.PyJWTError:
-        return RedirectResponse(url="/#/login?error=invalid_oidc_state")
+        resp = RedirectResponse(url="/#/login?error=invalid_oidc_state")
+        resp.delete_cookie("polypress_oidc_state", path="/")
+        return resp
+
+    if error or not code:
+        err_key = (error or "missing_oidc_code")[:80]
+        resp = RedirectResponse(url=f"/#/login?error={urllib.parse.quote(err_key, safe='')}")
+        resp.delete_cookie("polypress_oidc_state", path="/")
+        return resp
         
     try:
-        config_url = f"{settings.oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
-        openid_config = requests.get(config_url, timeout=5).json()
+        config_url = f"{(settings.oidc_issuer or '').rstrip('/')}/.well-known/openid-configuration"
+        cfg_res = safe_http_request(requests.get, config_url, timeout=5.0, allow_redirects=True, stream=False)
+        cfg_res.raise_for_status()
+        openid_config = cfg_res.json()
         token_endpoint = openid_config["token_endpoint"]
         userinfo_endpoint = openid_config["userinfo_endpoint"]
         
@@ -353,24 +443,29 @@ def oidc_callback(request: Request, code: str = Query(...), state: str = Query(N
             "client_id": settings.oidc_client_id,
             "client_secret": settings.oidc_client_secret
         }
-        token_res = requests.post(token_endpoint, data=token_data, timeout=5)
+        token_res = safe_http_request(requests.post, token_endpoint, data=token_data, timeout=5.0, allow_redirects=False, stream=False)
         token_res.raise_for_status()
         tokens = token_res.json()
         
         access_token = tokens["access_token"]
         
         headers = {"Authorization": f"Bearer {access_token}"}
-        userinfo_res = requests.get(userinfo_endpoint, headers=headers, timeout=5)
+        userinfo_res = safe_http_request(requests.get, userinfo_endpoint, headers=headers, timeout=5.0, allow_redirects=False, stream=False)
         userinfo_res.raise_for_status()
         userinfo = userinfo_res.json()
 
-        require_verified = bool(getattr(settings, "oidc_require_email_verified", False)) or (
-            os.getenv("POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED", "").strip().lower() == "true"
-        )
-        if require_verified and (
-            userinfo.get("email_verified") is False
-            or str(userinfo.get("email_verified", "true")).lower() == "false"
-        ):
+        env_req = os.getenv("POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED", "").strip().lower()
+        if env_req in ("false", "0", "no"):
+            require_verified = False
+        elif env_req in ("true", "1", "yes"):
+            require_verified = True
+        else:
+            db_req = getattr(settings, "oidc_require_email_verified", None)
+            require_verified = True if db_req is None else bool(db_req)
+
+        ev_val = userinfo.get("email_verified")
+        is_verified = (ev_val is True) or (isinstance(ev_val, str) and ev_val.strip().lower() == "true")
+        if require_verified and not is_verified:
             resp = RedirectResponse(url="/#/login?error=email_not_verified")
             resp.delete_cookie("polypress_oidc_state", path="/")
             return resp
@@ -383,14 +478,24 @@ def oidc_callback(request: Request, code: str = Query(...), state: str = Query(N
 
         name = userinfo.get("name") or userinfo.get("preferred_username") or email.split("@")[0]
         user = auth.process_oidc_user(db, email, name, userinfo)
-        session_token = auth.create_access_token({"sub": user.email})
-        resp = RedirectResponse(url=f"/#/login?token={urllib.parse.quote(session_token, safe='')}")
+        if not user.is_active:
+            resp = RedirectResponse(url="/#/login?error=account_disabled")
+            resp.delete_cookie("polypress_oidc_state", path="/")
+            return resp
+
+        session_token = auth.create_user_access_token(user)
+        resp = RedirectResponse(url="/#/")
+        auth.set_auth_cookie(resp, session_token, request)
         resp.delete_cookie("polypress_oidc_state", path="/")
         return resp
         
+    except PermissionError:
+        resp = RedirectResponse(url="/#/login?error=account_disabled")
+        resp.delete_cookie("polypress_oidc_state", path="/")
+        return resp
     except Exception as e:
         print(f"OIDC callback error: {e}")
-        resp = RedirectResponse(url=f"/#/login?error={urllib.parse.quote(str(e), safe='')}")
+        resp = RedirectResponse(url="/#/login?error=oidc_authentication_failed")
         resp.delete_cookie("polypress_oidc_state", path="/")
         return resp
 
@@ -415,10 +520,17 @@ def get_me(current_user: User = Depends(auth.get_authenticated_user), db: Sessio
     }
 
 @router.put("/me")
-def update_me(payload: dict, current_user: User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def update_me(
+    payload: dict,
+    request: Request,
+    response: Response,
+    current_user: User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
     if "name" in payload and str(payload.get("name") or "").strip():
         current_user.name = str(payload["name"]).strip()
 
+    password_changed = False
     new_password = payload.get("password")
     if new_password:
         if current_user.auth_type != "local":
@@ -429,10 +541,12 @@ def update_me(payload: dict, current_user: User = Depends(auth.get_current_user)
         if len(str(new_password)) < 8:
             raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
         current_user.password_hash = auth.hash_password(str(new_password))
+        current_user.token_version = (current_user.token_version or 1) + 1
+        password_changed = True
 
     db.commit()
     db.refresh(current_user)
-    return {
+    resp_data = {
         "detail": "Profile updated successfully",
         "id": current_user.id,
         "email": current_user.email,
@@ -443,6 +557,20 @@ def update_me(payload: dict, current_user: User = Depends(auth.get_current_user)
         "auth_type": current_user.auth_type,
         "allowed_tenants": current_user.allowed_tenants or []
     }
+    if password_changed:
+        rotated_token = auth.create_user_access_token(current_user)
+        auth.set_auth_cookie(response, rotated_token, request)
+        resp_data["access_token"] = rotated_token
+    return resp_data
+
+_LOGO_MAGIC_HEADERS = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+}
+MAX_LOGO_UPLOAD_BYTES = 2 * 1024 * 1024  # 2 MB
+
 
 @router.post("/branding/logo")
 def upload_branding_logo(
@@ -450,34 +578,43 @@ def upload_branding_logo(
     db: Session = Depends(get_db),
     current_user: User = Depends(auth.require_super_admin)
 ):
-    import shutil
-    # Validate extension
-    ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in [".png", ".jpg", ".jpeg", ".gif"]:
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in _LOGO_MAGIC_HEADERS:
         raise HTTPException(status_code=400, detail="Only PNG, JPG, JPEG, and GIF formats are allowed")
-    
-    # Target path
+
+    chunks = []
+    total_read = 0
+    while True:
+        chunk = file.file.read(65536)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > MAX_LOGO_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Logo file exceeds the 2 MB size limit")
+        chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
+    if not raw_bytes or not any(raw_bytes.startswith(sig) for sig in _LOGO_MAGIC_HEADERS[ext]):
+        raise HTTPException(status_code=400, detail="Uploaded file contents do not match a valid PNG/JPG/GIF image header")
+
     BASE_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
     branding_dir = os.path.join(BASE_DIR, "branding")
     os.makedirs(branding_dir, exist_ok=True)
-    
-    # Cleanup any existing custom logos
+
     for existing_file in os.listdir(branding_dir):
         if existing_file.startswith("custom_logo."):
             try:
                 os.remove(os.path.join(branding_dir, existing_file))
             except Exception:
                 pass
-                
+
     logo_filename = f"custom_logo{ext}"
     logo_path = os.path.join(branding_dir, logo_filename)
     logo_url = f"/branding/{logo_filename}"
-    
+
     try:
         with open(logo_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-            
-        # Persist path to GlobalSettings
+            buffer.write(raw_bytes)
+
         settings = db.query(GlobalSettings).first()
         if not settings:
             settings = GlobalSettings(app_logo=logo_url)
@@ -487,7 +624,13 @@ def upload_branding_logo(
         db.commit()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save logo file: {e}")
-        
+
+    try:
+        from main import invalidate_index_cache
+        invalidate_index_cache()
+    except Exception:
+        pass
+
     return {"status": "success", "logo_url": logo_url}
 
 @router.post("/branding/logo/reset")
@@ -495,11 +638,9 @@ def reset_branding_logo(
     db: Session = Depends(get_db),
     current_user: User = Depends(auth.require_super_admin)
 ):
-    # Target path
     BASE_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
     branding_dir = os.path.join(BASE_DIR, "branding")
-    
-    # Cleanup custom logos
+
     if os.path.exists(branding_dir):
         for existing_file in os.listdir(branding_dir):
             if existing_file.startswith("custom_logo."):
@@ -507,13 +648,18 @@ def reset_branding_logo(
                     os.remove(os.path.join(branding_dir, existing_file))
                 except Exception:
                     pass
-                    
-    # Clear app_logo in settings
+
     settings = db.query(GlobalSettings).first()
     if settings:
         settings.app_logo = None
         db.commit()
-        
+
+    try:
+        from main import invalidate_index_cache
+        invalidate_index_cache()
+    except Exception:
+        pass
+
     return {"status": "success", "logo_url": "/branding/logo.png"}
 
 @router.post("/forgot-password")
@@ -526,17 +672,13 @@ def forgot_password(payload: dict, request: Request, background_tasks: Backgroun
     if not password_reset_rate_limiter.check_and_record(f"forgot:{client_ip}:{email}", 10, 60):
         raise HTTPException(status_code=429, detail="Too many password reset requests. Please try again later.")
         
-    user = db.query(User).filter(User.email == email, User.auth_type == "local").first()
+    user = db.query(User).filter(func.lower(User.email) == email, User.auth_type == "local", User.is_active == True).first()
     if not user:
-        from sqlalchemy import func
-        user = db.query(User).filter(func.lower(User.email) == email, User.auth_type == "local").first()
-    if not user:
-        # Prevent user enumeration
         return {"detail": "If the email is registered for a local account, a reset link will be sent shortly."}
         
     token = secrets.token_urlsafe(32)
-    user.password_reset_token = token
-    user.password_reset_expires_at = datetime.utcnow() + timedelta(hours=1)
+    user.password_reset_token = auth.hash_reset_token(token)
+    user.password_reset_expires_at = utcnow() + timedelta(hours=1)
     db.commit()
     
     settings = db.query(GlobalSettings).first()
@@ -593,17 +735,19 @@ def reset_password(payload: dict, db: Session = Depends(get_db)):
     if len(str(new_password)) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters long")
         
+    token_hash = auth.hash_reset_token(str(token))
     user = db.query(User).filter(
-        User.password_reset_token == token,
-        User.password_reset_expires_at > datetime.utcnow()
+        User.password_reset_token == token_hash,
+        User.password_reset_expires_at > utcnow()
     ).first()
     
-    if not user:
+    if not user or not user.is_active:
         raise HTTPException(status_code=400, detail="Invalid or expired reset token")
         
     user.password_hash = auth.hash_password(str(new_password))
     user.password_reset_token = None
     user.password_reset_expires_at = None
+    user.token_version = (user.token_version or 1) + 1
     db.commit()
     
     return {"detail": "Password reset successfully. You can now login with your new credentials."}

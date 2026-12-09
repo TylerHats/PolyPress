@@ -3,10 +3,40 @@ import io
 import json
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Body
+from sqlalchemy import func
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 import database as db_mod
-from database import get_db, SubscriberList, Subscriber, User
+from database import (
+    get_db,
+    SubscriberList,
+    Subscriber,
+    User,
+    Campaign,
+    QueueItem,
+    TrackingLog,
+    SubscriberActivity,
+    AutomationState,
+    AutomationLog,
+    utcnow,
+)
 import auth
+from suppression_service import add_suppression, is_suppressed, remove_suppression, get_suppressed_email_map, normalize_email
+
+MAX_CSV_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+def _delete_subscribers_and_children(db: Session, sub_ids: list[int]) -> None:
+    if not sub_ids:
+        return
+    for offset in range(0, len(sub_ids), 500):
+        chunk = sub_ids[offset : offset + 500]
+        db.query(QueueItem).filter(QueueItem.subscriber_id.in_(chunk)).delete(synchronize_session=False)
+        db.query(TrackingLog).filter(TrackingLog.subscriber_id.in_(chunk)).delete(synchronize_session=False)
+        db.query(SubscriberActivity).filter(SubscriberActivity.subscriber_id.in_(chunk)).delete(synchronize_session=False)
+        db.query(AutomationLog).filter(AutomationLog.subscriber_id.in_(chunk)).delete(synchronize_session=False)
+        db.query(AutomationState).filter(AutomationState.subscriber_id.in_(chunk)).delete(synchronize_session=False)
+        db.query(Subscriber).filter(Subscriber.id.in_(chunk)).delete(synchronize_session=False)
 
 router = APIRouter(prefix="/api/lists", tags=["lists"])
 
@@ -80,7 +110,19 @@ def delete_subscriber_list(list_id: int, db: Session = Depends(get_db), current_
     sub_list = db.query(SubscriberList).filter(SubscriberList.id == list_id, SubscriberList.tenant_id == current_user.tenant_id).first()
     if not sub_list:
         raise HTTPException(status_code=404, detail="List not found")
-        
+
+    sub_ids = [r[0] for r in db.query(Subscriber.id).filter(Subscriber.list_id == list_id).all()]
+    _delete_subscribers_and_children(db, sub_ids)
+
+    campaigns = db.query(Campaign).filter(Campaign.tenant_id == sub_list.tenant_id).all()
+    for camp in campaigns:
+        if camp.list_id == list_id:
+            remaining_ids = [lid for lid in (camp.list_ids or []) if lid != list_id]
+            camp.list_id = remaining_ids[0] if remaining_ids else None
+        if isinstance(camp.list_ids, list) and list_id in camp.list_ids:
+            camp.list_ids = [lid for lid in camp.list_ids if lid != list_id]
+            flag_modified(camp, "list_ids")
+
     db.delete(sub_list)
     db.commit()
     return {"detail": "List deleted"}
@@ -146,6 +188,17 @@ def add_subscriber(list_id: int, payload: dict, db: Session = Depends(get_db), c
     email = payload.get("email")
     if not email:
         raise HTTPException(status_code=400, detail="Email is required")
+
+    target_status = payload.get("status", "active")
+    force_unsuppress = bool(payload.get("force_unsuppress", False))
+    if target_status == "active" and is_suppressed(db, sub_list.tenant_id, email):
+        if force_unsuppress:
+            remove_suppression(db, sub_list.tenant_id, email)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Email address is on the tenant global suppression list. Remove it from Suppressions first or pass force_unsuppress=true.",
+            )
         
     # Check if subscriber exists in this list
     if current_user.role == "super_admin":
@@ -163,9 +216,18 @@ def add_subscriber(list_id: int, payload: dict, db: Session = Depends(get_db), c
     if existing:
         old_status = existing.status
         existing.name = payload.get("name", existing.name)
-        existing.status = payload.get("status", "active")
+        existing.status = target_status
         existing.custom_data = payload.get("custom_data", existing.custom_data)
         existing.tags = payload.get("tags", existing.tags)
+        if target_status in ("unsubscribed", "bounced", "spam"):
+            add_suppression(
+                db,
+                sub_list.tenant_id,
+                existing.email,
+                reason=("complaint" if target_status == "spam" else ("hard_bounce" if target_status == "bounced" else "unsubscribe")),
+                source="Manual Admin",
+                sync_subscribers=True,
+            )
         db.commit()
         db.refresh(existing)
         
@@ -180,12 +242,21 @@ def add_subscriber(list_id: int, payload: dict, db: Session = Depends(get_db), c
         list_id=list_id,
         email=email,
         name=payload.get("name"),
-        status=payload.get("status", "active"),
+        status=target_status,
         custom_data=payload.get("custom_data", {}),
         tags=payload.get("tags", []),
         source_tag=payload.get("source_tag", "Manual Admin")
     )
     db.add(subscriber)
+    if target_status in ("unsubscribed", "bounced", "spam"):
+        add_suppression(
+            db,
+            sub_list.tenant_id,
+            email,
+            reason=("complaint" if target_status == "spam" else ("hard_bounce" if target_status == "bounced" else "unsubscribe")),
+            source="Manual Admin",
+            sync_subscribers=True,
+        )
     db.commit()
     db.refresh(subscriber)
     
@@ -213,8 +284,8 @@ def remove_subscriber(list_id: int, sub_id: int, db: Session = Depends(get_db), 
     
     if not subscriber:
         raise HTTPException(status_code=404, detail="Subscriber not found")
-        
-    db.delete(subscriber)
+
+    _delete_subscribers_and_children(db, [subscriber.id])
     db.commit()
     return {"detail": "Subscriber removed"}
 
@@ -266,7 +337,7 @@ def parse_status_value(raw_val: str, status_mappings: dict = None) -> str:
 # CSV PARSING & IMPORT
 
 @router.post("/{list_id}/parse-headers")
-async def parse_csv_headers(list_id: int, file: UploadFile = File(...), delimiter: str = None, db: Session = Depends(get_db), current_user: User = Depends(auth.require_tenant_write_access)):
+def parse_csv_headers(list_id: int, file: UploadFile = File(...), delimiter: str = None, db: Session = Depends(get_db), current_user: User = Depends(auth.require_tenant_write_access)):
     if current_user.role == "super_admin":
         sub_list = db.query(SubscriberList).filter(SubscriberList.id == list_id).first()
     else:
@@ -277,8 +348,10 @@ async def parse_csv_headers(list_id: int, file: UploadFile = File(...), delimite
     if not sub_list:
         raise HTTPException(status_code=404, detail="List not found")
         
-    contents = await file.read()
-    decoded = contents.decode('utf-8', errors='ignore')
+    contents = file.file.read(MAX_CSV_UPLOAD_BYTES + 1)
+    if len(contents) > MAX_CSV_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="CSV file exceeds maximum 25 MB limit")
+    decoded = contents.decode('utf-8-sig', errors='ignore')
     
     # Resolve custom delimiter
     if delimiter in ["comma", ","]:
@@ -302,7 +375,7 @@ async def parse_csv_headers(list_id: int, file: UploadFile = File(...), delimite
     return {"headers": [h.strip() for h in headers if h.strip()]}
 
 @router.post("/{list_id}/import")
-async def import_csv_subscribers(
+def import_csv_subscribers(
     list_id: int,
     file: UploadFile = File(...),
     mapping: str = Form(...), # JSON mapping: {"email": "Email", "name": "Name", "custom_fields": {"city": "CityCol"}}
@@ -334,8 +407,10 @@ async def import_csv_subscribers(
     if not email_col:
         raise HTTPException(status_code=400, detail="Email column mapping is required")
         
-    contents = await file.read()
-    decoded = contents.decode('utf-8', errors='ignore')
+    contents = file.file.read(MAX_CSV_UPLOAD_BYTES + 1)
+    if len(contents) > MAX_CSV_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="CSV file exceeds maximum 25 MB limit")
+    decoded = contents.decode('utf-8-sig', errors='ignore')
     
     # Resolve custom delimiter
     if delimiter in ["comma", ","]:
@@ -353,6 +428,8 @@ async def import_csv_subscribers(
     
     imported_count = 0
     skipped_count = 0
+    suppressed_count = 0
+    suppressed_map = get_suppressed_email_map(db, sub_list.tenant_id)
     
     # Pre-fetch existing subscribers to avoid N+1 queries during matching
     if current_user.role == "super_admin":
@@ -366,9 +443,14 @@ async def import_csv_subscribers(
         ).all()}
     
     new_actives = []
+    now_utc = utcnow()
     for row in reader:
-        # Resolve column names (handling whitespace)
-        row_clean = {k.strip(): v.strip() for k, v in row.items() if k}
+        # Handle ragged CSV rows (k is None for extra cols; v is None for short rows)
+        row_clean = {
+            str(k).strip(): (str(v).strip() if v is not None else "")
+            for k, v in row.items()
+            if k is not None and str(k).strip()
+        }
         
         email_val = row_clean.get(email_col)
         if not email_val or "@" not in email_val:
@@ -388,6 +470,17 @@ async def import_csv_subscribers(
         status_val = "active"
         if status_col and status_col in row_clean:
             status_val = parse_status_value(row_clean[status_col], status_mappings)
+
+        # Respect tenant-wide global suppression list when importing active contacts
+        supp_reason = suppressed_map.get(email_key)
+        if supp_reason and status_val == "active":
+            suppressed_count += 1
+            if supp_reason == "complaint":
+                status_val = "spam"
+            elif supp_reason == "hard_bounce":
+                status_val = "bounced"
+            else:
+                status_val = "unsubscribed"
             
         if email_key in existing_subs:
             sub = existing_subs[email_key]
@@ -395,7 +488,6 @@ async def import_csv_subscribers(
             if name_val:
                 sub.name = name_val
             sub.status = status_val
-            from sqlalchemy.orm.attributes import flag_modified
             merged_custom = dict(sub.custom_data or {})
             merged_custom.update(custom_data)
             sub.custom_data = merged_custom
@@ -411,7 +503,7 @@ async def import_csv_subscribers(
                 status=status_val,
                 custom_data=custom_data,
                 source_tag="CSV Import",
-                created_at=datetime.utcnow()
+                created_at=now_utc
             )
             db.add(sub)
             existing_subs[email_key] = sub
@@ -425,12 +517,12 @@ async def import_csv_subscribers(
             
     db.commit()
     
-    # Trigger automation list join flows
-    from automation_worker import trigger_automation_on_list_join
-    for active_sub in new_actives:
-        trigger_automation_on_list_join(db, active_sub, list_id)
+    # Trigger automation list join flows in bulk
+    if new_actives:
+        from automation_worker import trigger_automations_on_list_join_bulk
+        trigger_automations_on_list_join_bulk(db, new_actives, list_id)
         
-    return {"imported": imported_count, "skipped": skipped_count}
+    return {"imported": imported_count, "skipped": skipped_count, "suppressed": suppressed_count}
 
 @router.get("/{list_id}/subscribers/{sub_id}/activity")
 def get_subscriber_activity(
@@ -560,13 +652,16 @@ def bulk_unsubscribe_subscribers(
     if not sub_ids:
         return {"detail": "No subscribers specified."}
         
-    db.query(Subscriber).filter(
+    subs_to_unsub = db.query(Subscriber).filter(
         Subscriber.id.in_(sub_ids),
         Subscriber.list_id == list_id
-    ).update({"status": "unsubscribed"}, synchronize_session=False)
+    ).all()
+    for s in subs_to_unsub:
+        s.status = "unsubscribed"
+        add_suppression(db, sub_list.tenant_id, s.email, reason="unsubscribe", source="Bulk Admin", sync_subscribers=False)
     
     db.commit()
-    return {"detail": f"Successfully unsubscribed {len(sub_ids)} contacts."}
+    return {"detail": f"Successfully unsubscribed {len(subs_to_unsub)} contacts."}
 
 @router.post("/{list_id}/bulk-action")
 def bulk_action_subscribers(
@@ -622,8 +717,7 @@ def bulk_action_subscribers(
         return {"detail": "No matching subscribers found for bulk action."}
         
     if action == "delete":
-        for s in subscribers_to_update:
-            db.delete(s)
+        _delete_subscribers_and_children(db, [s.id for s in subscribers_to_update])
         db.commit()
         return {"detail": f"Successfully deleted {count} contacts."}
         
@@ -633,6 +727,15 @@ def bulk_action_subscribers(
             raise HTTPException(status_code=400, detail="Invalid target status")
         for s in subscribers_to_update:
             s.status = new_status
+            if new_status in ("unsubscribed", "bounced", "spam"):
+                add_suppression(
+                    db,
+                    sub_list.tenant_id,
+                    s.email,
+                    reason=("complaint" if new_status == "spam" else ("hard_bounce" if new_status == "bounced" else "unsubscribe")),
+                    source="Bulk Action",
+                    sync_subscribers=False,
+                )
         db.commit()
         return {"detail": f"Successfully updated status to '{new_status}' for {count} contacts."}
         

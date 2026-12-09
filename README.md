@@ -4,7 +4,7 @@
   <img src="branding/logo.png" alt="PolyPress Logo" width="220" />
 </p>
 
-**PolyPress** is a premium, self-hosted, multitenant email newsletter management system. Designed to replace commercial newsletter tools, it offers strong data privacy, white-labeling capabilities, OIDC authorization, multi-domain SMTP connection pooling, automated bot/security scanner filtering, and flexible sending profiles (external SMTP relays or an internal direct-sending MTA).
+**PolyPress** is a self-hosted, multi-tenant email newsletter platform and direct MTA. Designed as a privacy-first alternative to commercial SaaS tools, it features MultiFernet encryption at rest for stored credentials, HMAC-signed VERP bounce correlation with a tenant-wide global suppression list, durable webhook queues with replay-resistant signatures, a pre-flight deliverability linter, HttpOnly cookie + CSRF session protection, OIDC single sign-on, multi-domain SMTP connection pooling, automated bot/security scanner filtering, and non-root multi-arch Docker images.
 
 ---
 
@@ -34,6 +34,8 @@ graph TD
     IMAPWorker[IMAP Bounce Worker] -->|Poll Bounces| Mailbox[Bounce Mailbox]
     Mailbox --> IMAPWorker
     IMAPWorker --> DB
+    WebhookWorker[Durable Webhook Worker] --> DB
+    WebhookWorker -->|Signed Webhooks| Endpoints[External Webhook Endpoints]
 ```
 
 ---
@@ -42,8 +44,8 @@ graph TD
 
 ### 1. Requirements
 *   **OS**: Linux (Ubuntu/Debian recommended).
-*   **Python**: Version 3.8 or higher.
-*   **Docker** (Optional for container deployments).
+*   **Python**: Version 3.10 or higher.
+*   **Docker** (Optional for multi-arch container deployments).
 
 ### 2. Automated Bootstrap Installation
 ```bash
@@ -54,13 +56,16 @@ To run manually:
 ```bash
 source venv/bin/activate
 cd backend
-uvicorn main:app --host 0.0.0.0 --port 8000
+uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1,::1
 ```
 
 ### 3. Docker Compose Deployment
 ```bash
+mkdir -p data backups certs branding && chown -R 1000:1000 data backups certs branding
 docker compose up -d
 ```
+
+> **Note:** The Docker container runs as the unprivileged `polypress` user (UID `1000`). For production deployments behind a reverse proxy, set `POLYPRESS_MASTER_KEY`, `JWT_SECRET_KEY`, `CORS_ALLOW_ORIGINS`, and `FORWARDED_ALLOW_IPS` in `docker-compose.yml` (see [DOCKER_README.md](DOCKER_README.md) and the [Installation & Setup Wiki](https://github.com/TylerHats/PolyPress/wiki/Installation-and-Setup)).
 
 Open http://localhost:8000 in your browser to go through the First-Open setup wizard.
 

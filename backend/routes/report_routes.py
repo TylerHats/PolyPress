@@ -4,7 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from database import get_db, get_history_db, User, Tenant, HistoricalMetric, Campaign, Subscriber, SubscriberList
+from database import get_db, get_history_db, User, Tenant, HistoricalMetric, Campaign, Subscriber, SubscriberList, utcnow
 import auth
 from analytics_service import get_bulk_campaign_metrics, reconcile_campaign_counts_bulk
 
@@ -208,10 +208,12 @@ def update_report_settings(
     retention_days = payload.get("retention_days")
     frequency_hours = payload.get("frequency_hours")
     
-    if retention_days is not None and not isinstance(retention_days, int):
-        raise HTTPException(status_code=400, detail="retention_days must be an integer")
-    if frequency_hours is not None and not isinstance(frequency_hours, int):
-        raise HTTPException(status_code=400, detail="frequency_hours must be an integer")
+    if retention_days is not None:
+        if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days < 1 or retention_days > 3650:
+            raise HTTPException(status_code=400, detail="retention_days must be an integer between 1 and 3650")
+    if frequency_hours is not None:
+        if isinstance(frequency_hours, bool) or not isinstance(frequency_hours, int) or frequency_hours < 1 or frequency_hours > 8760:
+            raise HTTPException(status_code=400, detail="frequency_hours must be an integer between 1 and 8760")
         
     if current_user.tenant_id is None:
         if current_user.role != "super_admin":
@@ -269,7 +271,7 @@ def force_record_snapshot(
     history_db: Session = Depends(get_history_db),
     current_user: User = Depends(auth.require_tenant_admin)
 ):
-    now = datetime.utcnow()
+    now = utcnow()
 
     def _compute_tenant_totals(camp_list):
         if not camp_list:
