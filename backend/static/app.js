@@ -108,6 +108,23 @@
                 .replace(/\b(?:behavior|-moz-binding)\s*:/gi, 'invalid-prop:');
         }
 
+        // Blocks script-capable URL schemes; data: URLs are only kept for raster images.
+        function _isUnsafePreviewUrl(normalizedUrl) {
+            if (normalizedUrl.startsWith('javascript:') || normalizedUrl.startsWith('vbscript:')) return true;
+            if (normalizedUrl.startsWith('data:')) return !/^data:image\/(?:png|gif|jpe?g|webp|avif|bmp);/.test(normalizedUrl);
+            return false;
+        }
+
+        function _stripUnsafePreviewMarkup(html) {
+            return html
+                .replace(/<(script|iframe|object|embed|applet|base|form)\b[\s\S]*?(?:<\/\1\s*>|\/>)/gi, '')
+                .replace(/<\/?(script|iframe|object|embed|applet|base|form)\b[^>]*>/gi, '')
+                .replace(/<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*>/gi, '')
+                .replace(/<link\b[^>]*rel\s*=\s*(?:"import"|'import'|import)[^>]*>/gi, '')
+                .replace(/\s(?:on[a-z0-9_-]+|srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+                .replace(/\s(href|src|action|xlink:href|poster)\s*=\s*(?:"\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^']*'|\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^\s>]*)/gi, '');
+        }
+
         function sanitizeFullHtmlForPreview(rawHtml) {
             const s = String(rawHtml || '');
             if (!s) return '';
@@ -127,7 +144,7 @@
                         }
                         if (urlAttrs.has(name)) {
                             const norm = attr.value.replace(/[\s\u0000-\u001f]+/g, '').toLowerCase();
-                            if (norm.startsWith('javascript:') || norm.startsWith('vbscript:') || norm.startsWith('data:text/html')) {
+                            if (_isUnsafePreviewUrl(norm)) {
                                 el.removeAttribute(attr.name);
                             }
                         } else if (name === 'style') {
@@ -137,13 +154,15 @@
                 });
                 return '<!DOCTYPE html>' + doc.documentElement.outerHTML;
             }
-            return _sanitizePreviewCssText(s)
-                .replace(/<(script|iframe|object|embed|applet|base|form)\b[\s\S]*?(?:<\/\1\s*>|\/>)/gi, '')
-                .replace(/<\/?(script|iframe|object|embed|applet|base|form)\b[^>]*>/gi, '')
-                .replace(/<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*>/gi, '')
-                .replace(/<link\b[^>]*rel\s*=\s*(?:"import"|'import'|import)[^>]*>/gi, '')
-                .replace(/\s(?:on[a-z0-9_-]+|srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-                .replace(/\s(href|src|action|xlink:href|poster)\s*=\s*(?:"\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^']*'|\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^\s>]*)/gi, '');
+            // Regex fallback (no DOMParser): repeat until nothing changes so removed
+            // fragments can't splice together into a new tag or handler.
+            let out = _sanitizePreviewCssText(s);
+            for (let pass = 0; pass < 10; pass++) {
+                const next = _stripUnsafePreviewMarkup(out);
+                if (next === out) break;
+                out = next;
+            }
+            return out;
         }
 
         function compileBlocksToHtml(blocks, customFooterHtml = null, isFooterMode = false) {
@@ -4713,7 +4732,8 @@
                                     const normalizeUrl = (raw) => {
                                         if (!raw) return '';
                                         let u = raw.trim();
-                                        if (u === '#' || u.startsWith('javascript:')) return '';
+                                        const scheme = u.replace(/[\s\u0000-\u001f]+/g, '').toLowerCase();
+                                        if (u === '#' || /^(?:javascript|vbscript|data):/.test(scheme)) return '';
                                         try {
                                             if (u.includes('/api/track/click/') && u.includes('url=')) {
                                                 const parsed = new URL(u, window.location.origin);

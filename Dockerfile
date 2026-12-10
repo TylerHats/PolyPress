@@ -1,5 +1,6 @@
 # Use an official lightweight Python runtime based on Alpine
-FROM python:3.14-alpine
+# Pinned by digest; Dependabot's docker updater keeps the digest current.
+FROM python:3.14-alpine@sha256:612257d84643cd0004760235eac1b33ca0b4b7d45910a9644033020e9a316487
 
 # Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -24,10 +25,13 @@ RUN apk update && \
     apk upgrade --no-cache && \
     apk add --no-cache git su-exec
 
-# Copy requirements, upgrade pip, and install dependencies
+# Install dependencies, then remove pip from the runtime image. Docker installs update by
+# pulling a new image (the in-app updater is disabled in containers), so pip is not needed at
+# runtime, and its vendored pkg_resources is reported as setuptools 70.3.0 (CVE-2025-47273).
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r /app/backend/requirements.txt
+RUN pip install --no-cache-dir -r /app/backend/requirements.txt && \
+    pip uninstall -y pip && \
+    rm -rf /usr/local/lib/python3.*/ensurepip
 
 # Copy the rest of the application code
 COPY . /app

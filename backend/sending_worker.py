@@ -2,7 +2,8 @@ import time
 import logging
 import asyncio
 from datetime import datetime, timedelta
-import hashlib
+import hmac
+import secrets
 import html as html_lib
 import smtplib
 import ssl
@@ -79,6 +80,32 @@ def get_cached_global_settings(force_refresh: bool = False) -> dict:
             return snapshot
         finally:
             db.close()
+
+# Per-process key for SMTP pool cache keys, so a password change opens a new
+# connection without putting a plain password digest in the key.
+_POOL_KEY_SECRET = secrets.token_bytes(32)
+
+_URL_TOKEN_RE = re.compile(r'https?://[^\s"\'<>]+')
+_UNSUB_TAIL_RE = re.compile(r'\d+/\d+(?:\?[^\s"\'<>]*)?')
+_UNSUB_PATH = "/api/embed/unsubscribe/"
+
+
+def _find_list_unsubscribe_url(html: str) -> str:
+    """Return the first one-click unsubscribe URL in the HTML, or "".
+
+    Scans URL tokens with linear-time patterns instead of one regex with a
+    greedy prefix, which backtracked polynomially on long crafted bodies.
+    """
+    for token_match in _URL_TOKEN_RE.finditer(html or ""):
+        token = token_match.group(0)
+        idx = token.rfind(_UNSUB_PATH)
+        while idx > 0:
+            tail = _UNSUB_TAIL_RE.match(token, idx + len(_UNSUB_PATH))
+            if tail:
+                return token[:tail.end()]
+            idx = token.rfind(_UNSUB_PATH, 0, idx)
+    return ""
+
 
 def html_to_text(html: str) -> str:
     if not html:
@@ -313,9 +340,9 @@ def _build_mime_message_and_envelope(item: QueueItem, tenant: Tenant, body_html_
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=sender_domain)
 
-    match = re.search(r'https?://[^\s"\'<>]+/api/embed/unsubscribe/\d+/\d+(?:\?[^\s"\'<>]*)?', effective_html)
-    if match:
-        msg["List-Unsubscribe"] = f"<{match.group(0)}>"
+    unsubscribe_url = _find_list_unsubscribe_url(effective_html)
+    if unsubscribe_url:
+        msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"
         msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 
     plain_text = html_to_text(effective_html)
@@ -354,7 +381,7 @@ def send_external_smtp(item: QueueItem, tenant: Tenant, body_html_override: str 
 
         msg_bytes, envelope_sender = _build_mime_message_and_envelope(item, tenant, body_html_override=body_html_override)
         use_reuse = global_settings.get("smtp_connection_reuse", True)
-        pw_sig = hashlib.sha256((password or "").encode("utf-8")).hexdigest()[:12]
+        pw_sig = hmac.new(_POOL_KEY_SECRET, (password or "").encode("utf-8"), "sha256").hexdigest()[:12]
         conn_key = f"{tenant.id or 0}:{host}:{port}:{username}:{pw_sig}:{bool(use_ssl)}:{bool(use_tls)}"
 
         if use_reuse:

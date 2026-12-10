@@ -414,8 +414,9 @@ def get_index_html_response() -> HTMLResponse:
                     "Expires": "0"
                 }
             )
-        except Exception as e:
-            return HTMLResponse(content=f"Error loading index.html: {str(e)}", status_code=500)
+        except Exception:
+            logger.exception("Error loading static index.html")
+            return HTMLResponse(content="<h3>PolyPress could not load index.html. Check the server logs for details.</h3>", status_code=500)
     return HTMLResponse(content="<h3>PolyPress static index.html not found</h3>", status_code=404)
 
 @app.get("/")
