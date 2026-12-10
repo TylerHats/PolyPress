@@ -2,7 +2,7 @@ import time
 import logging
 import asyncio
 from datetime import datetime, timedelta
-import hashlib
+import hmac
 import html as html_lib
 import smtplib
 import ssl
@@ -79,6 +79,45 @@ def get_cached_global_settings(force_refresh: bool = False) -> dict:
             return snapshot
         finally:
             db.close()
+
+# SMTP pool keys carry a per-identity credential generation instead of a password
+# digest: when a tenant's SMTP password changes, the generation bumps and a fresh
+# authenticated connection is opened.
+_SMTP_CRED_GENERATIONS: dict[str, tuple[str, int]] = {}
+_SMTP_CRED_LOCK = threading.Lock()
+
+
+def _smtp_credential_generation(identity: str, password: str) -> int:
+    pw = password or ""
+    with _SMTP_CRED_LOCK:
+        entry = _SMTP_CRED_GENERATIONS.get(identity)
+        if entry is not None and hmac.compare_digest(entry[0].encode("utf-8"), pw.encode("utf-8")):
+            return entry[1]
+        generation = 0 if entry is None else entry[1] + 1
+        _SMTP_CRED_GENERATIONS[identity] = (pw, generation)
+        return generation
+
+_URL_TOKEN_RE = re.compile(r'https?://[^\s"\'<>]+')
+_UNSUB_TAIL_RE = re.compile(r'\d+/\d+(?:\?[^\s"\'<>]*)?')
+_UNSUB_PATH = "/api/embed/unsubscribe/"
+
+
+def _find_list_unsubscribe_url(html: str) -> str:
+    """Return the first one-click unsubscribe URL in the HTML, or "".
+
+    Scans URL tokens with linear-time patterns instead of one regex with a
+    greedy prefix, which backtracked polynomially on long crafted bodies.
+    """
+    for token_match in _URL_TOKEN_RE.finditer(html or ""):
+        token = token_match.group(0)
+        idx = token.rfind(_UNSUB_PATH)
+        while idx > 0:
+            tail = _UNSUB_TAIL_RE.match(token, idx + len(_UNSUB_PATH))
+            if tail:
+                return token[:tail.end()]
+            idx = token.rfind(_UNSUB_PATH, 0, idx)
+    return ""
+
 
 def html_to_text(html: str) -> str:
     if not html:
@@ -313,9 +352,9 @@ def _build_mime_message_and_envelope(item: QueueItem, tenant: Tenant, body_html_
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=sender_domain)
 
-    match = re.search(r'https?://[^\s"\'<>]+/api/embed/unsubscribe/\d+/\d+(?:\?[^\s"\'<>]*)?', effective_html)
-    if match:
-        msg["List-Unsubscribe"] = f"<{match.group(0)}>"
+    unsubscribe_url = _find_list_unsubscribe_url(effective_html)
+    if unsubscribe_url:
+        msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"
         msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 
     plain_text = html_to_text(effective_html)
@@ -354,8 +393,8 @@ def send_external_smtp(item: QueueItem, tenant: Tenant, body_html_override: str 
 
         msg_bytes, envelope_sender = _build_mime_message_and_envelope(item, tenant, body_html_override=body_html_override)
         use_reuse = global_settings.get("smtp_connection_reuse", True)
-        pw_sig = hashlib.sha256((password or "").encode("utf-8")).hexdigest()[:12]
-        conn_key = f"{tenant.id or 0}:{host}:{port}:{username}:{pw_sig}:{bool(use_ssl)}:{bool(use_tls)}"
+        cred_gen = _smtp_credential_generation(f"{tenant.id or 0}:{host}:{port}:{username}", password)
+        conn_key = f"{tenant.id or 0}:{host}:{port}:{username}:g{cred_gen}:{bool(use_ssl)}:{bool(use_tls)}"
 
         if use_reuse:
             server = get_pooled_smtp(conn_key, host, port, use_ssl, use_tls, username, password)

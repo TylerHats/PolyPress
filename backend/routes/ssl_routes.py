@@ -13,7 +13,14 @@ BASE_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CERTS_DIR = os.path.join(BASE_DIR, "certs")
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+def _is_valid_contact_email(email: str) -> bool:
+    """local@domain.tld check without a backtracking regex (CodeQL py/polynomial-redos)."""
+    if len(email) > 254 or any(ch.isspace() for ch in email):
+        return False
+    local, sep, domain = email.partition("@")
+    if not sep or not local or "@" in domain:
+        return False
+    return "." in domain[1:-1]
 
 
 @router.get("/status")
@@ -75,7 +82,7 @@ def generate_ssl_certificate(payload: dict, current_user: User = Depends(auth.re
         raise HTTPException(status_code=400, detail="Domain name and email address are required")
     if not _DOMAIN_RE.match(domain):
         raise HTTPException(status_code=400, detail="Invalid domain hostname format (FQDN required, no wildcards or URLs)")
-    if not _EMAIL_RE.match(email):
+    if not _is_valid_contact_email(email):
         raise HTTPException(status_code=400, detail="Invalid contact email address")
 
     if not acme_lock.acquire(blocking=False):
