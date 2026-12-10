@@ -39,6 +39,9 @@ jobs:
           # Needed by the FastAPI/Starlette TestClient; not shipped in the image.
           pip install httpx2
 
+      - name: Fetch the wiki (one test reconciles the docs against the code)
+        run: git clone --depth 1 https://github.com/TylerHats/PolyPress.wiki.git ../PolyPress.wiki
+
       - name: Compile
         run: python -m compileall -q backend
 
