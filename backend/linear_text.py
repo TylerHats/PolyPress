@@ -11,7 +11,6 @@ replaced, but each input character is examined a bounded number of times:
   with the same missing closer cannot match either, so scanning stops early.
 """
 import re
-from bisect import bisect_left
 from typing import Callable, List, Optional, Tuple
 
 _WS = re.compile(r"\s*")
@@ -283,76 +282,88 @@ def bypass_preview_conditions(text: str) -> str:
 
 
 _IF_HEADER = re.compile(r"\{%\s*if\s+", re.IGNORECASE)
-_IF_START = re.compile(r"\{%\s*if\b", re.IGNORECASE)
 _ENDIF = re.compile(r"\{%\s*endif\s*%\}", re.IGNORECASE)
 
 
-def resolve_conditionals_once(text: str, evaluate: Callable[[str, str], str]) -> Tuple[str, int]:
-    """One left-to-right pass resolving ``{% if COND %}BODY{% endif %}`` blocks.
+def resolve_conditionals(text: str, condition_holds: Callable[[str], bool]) -> str:
+    """Resolve ``{% if COND %}BODY{% endif %}`` blocks, nested to any depth.
 
-    Equivalent to ``re.subn`` with the pattern
-    ``\\{%\\s*if\\s+(.*?)\\s*%\\}((?:(?!\\{%\\s*if\\b).)*?)\\{%\\s*endif\\s*%\\}``
-    (DOTALL | IGNORECASE), calling ``evaluate(condition, body)`` for each
-    match. The lazy condition may extend past a ``%}`` when the body that
-    follows would otherwise contain another ``{% if``; that behaviour is kept.
+    Each ``{% endif %}`` closes the nearest still-open ``{% if %}`` (a stack),
+    so inner blocks always pair with their own ``endif``. A block whose
+    condition does not hold is removed together with everything inside it;
+    ``condition_holds(cond)`` is called with the stripped condition text, and
+    only for blocks that are not already inside a removed block.
+
+    Unbalanced tags never raise: an ``{% if %}`` that is never closed and an
+    ``{% endif %}`` with nothing to close are left in the output unchanged
+    (``strip_unresolved_tags`` removes them afterwards), and the content around
+    them stays visible. Balanced blocks elsewhere in the text still resolve.
+
+    The text is tokenised once and each tag is looked at a bounded number of
+    times, so the running time is linear in the size of the input (a tag
+    header with no ``%}`` after it ends the search for further headers).
     """
     if "{%" not in text:
-        return text, 0
+        return text
 
-    # Index every tag opener once.
-    endif_starts: List[int] = []
-    endif_ends: List[int] = []
-    if_starts: List[int] = []
-    headers: List[Tuple[int, int]] = []
+    # Tokens: (start, end, condition) for an if, (start, end, None) for an endif.
+    # An if header runs to the first '%}' and cannot contain another '{%'.
+    tokens: List[Tuple[int, int, Optional[str]]] = []
+    pct = _NextStr(text, "%}")
+    headers_possible = True
     i = text.find("{%")
     while i != -1:
         em = _ENDIF.match(text, i)
         if em is not None:
-            endif_starts.append(i)
-            endif_ends.append(em.end())
-        else:
-            if _IF_START.match(text, i) is not None:
-                if_starts.append(i)
-                hm = _IF_HEADER.match(text, i)
-                if hm is not None:
-                    headers.append((i, hm.end()))
+            tokens.append((i, em.end(), None))
+            i = text.find("{%", em.end())
+            continue
+        if headers_possible:
+            hm = _IF_HEADER.match(text, i)
+            if hm is not None:
+                z = pct.find(hm.end())
+                if z == -1:
+                    headers_possible = False  # no '%}' remains for any later header
+                else:
+                    nxt = text.find("{%", hm.end())
+                    if nxt == -1 or nxt > z:
+                        tokens.append((i, z + 2, text[hm.end():z].strip()))
+                        i = nxt if nxt == -1 else text.find("{%", z + 2)
+                        continue
         i = text.find("{%", i + 2)
 
-    # A '%}' at z closes a usable condition if the first endif after it comes
-    # before any further '{% if'.
-    good_z: List[int] = []
-    z = text.find("%}")
-    while z != -1:
-        u0 = z + 2
-        ei = bisect_left(endif_starts, u0)
-        if ei < len(endif_starts):
-            bi = bisect_left(if_starts, u0)
-            if bi == len(if_starts) or if_starts[bi] > endif_starts[ei]:
-                good_z.append(z)
-        z = text.find("%}", u0)
-
-    if not good_z or not headers:
-        return text, 0
+    # Pair every endif with the nearest open if.
+    matched = [False] * len(tokens)
+    open_ifs: List[int] = []
+    for idx, (_, _, cond) in enumerate(tokens):
+        if cond is not None:
+            open_ifs.append(idx)
+        elif open_ifs:
+            matched[open_ifs.pop()] = True
+            matched[idx] = True
+    if not any(matched):
+        return text
 
     out: List[str] = []
     pos = 0
-    count = 0
-    for s, g in headers:
-        if s < pos:
+    hidden = 0  # number of enclosing blocks that are being removed
+    stack: List[int] = []  # per open block: 1 if it started hiding content
+    for idx, (start, end, cond) in enumerate(tokens):
+        if not matched[idx]:
             continue
-        gi = bisect_left(good_z, g)
-        if gi == len(good_z):
-            break  # later headers start even further right
-        z = good_z[gi]
-        ei = bisect_left(endif_starts, z + 2)
-        out.append(text[pos:s])
-        out.append(evaluate(text[g:z], text[z + 2:endif_starts[ei]]))
-        pos = endif_ends[ei]
-        count += 1
-    if count == 0:
-        return text, 0
+        if hidden == 0:
+            out.append(text[pos:start])
+        pos = end
+        if cond is not None:
+            if hidden == 0 and condition_holds(cond):
+                stack.append(0)
+            else:
+                hidden += 1
+                stack.append(1)
+        else:
+            hidden -= stack.pop()
     out.append(text[pos:])
-    return "".join(out), count
+    return "".join(out)
 
 
 def strip_unresolved_tags(text: str) -> str:

@@ -174,11 +174,11 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
         rendered = linear_text.bypass_preview_conditions(rendered)
 
     # Evaluate conditional logic blocks BEFORE substituting subscriber merge tags
-    def evaluate_inline_condition(condition: str, inner_content: str) -> str:
+    def condition_holds(condition: str) -> bool:
         cond_expr = condition.strip()
         
         if cond_expr.lower() in ("true", "show_in_preview"):
-            return inner_content
+            return True
         
         if isinstance(subscriber.tags, list):
             sub_tags = [str(t).strip().lower() for t in subscriber.tags if t]
@@ -190,10 +190,10 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
         
         if tag_match:
             val = tag_match.group(1).strip().lower()
-            return inner_content if val in sub_tags else ""
+            return val in sub_tags
         elif tag_not_match:
             val = tag_not_match.group(1).strip().lower()
-            return inner_content if val not in sub_tags else ""
+            return val not in sub_tags
             
         field_match = re.match(r'^([a-zA-Z0-9_-]+)\s*==\s*["\']([^"\']*)["\']$', cond_expr)
         field_ne_match = re.match(r'^([a-zA-Z0-9_-]+)\s*!=\s*["\']([^"\']*)["\']$', cond_expr)
@@ -208,7 +208,7 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
                 sub_val = subscriber.name
             elif subscriber.custom_data and field in subscriber.custom_data:
                 sub_val = subscriber.custom_data[field]
-            return inner_content if str(sub_val or "").strip().lower() == target_val else ""
+            return str(sub_val or "").strip().lower() == target_val
             
         if field_ne_match:
             field = field_ne_match.group(1).strip()
@@ -220,13 +220,13 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
                 sub_val = subscriber.name
             elif subscriber.custom_data and field in subscriber.custom_data:
                 sub_val = subscriber.custom_data[field]
-            return inner_content if str(sub_val or "").strip().lower() != target_val else ""
+            return str(sub_val or "").strip().lower() != target_val
             
         loc_match = re.match(r'^location\s+contains\s+["\']([^"\']+)["\']$', cond_expr, re.IGNORECASE)
         if loc_match:
             val = loc_match.group(1).strip().lower()
             sub_loc = str(subscriber.ip_location or "").strip().lower()
-            return inner_content if val in sub_loc else ""
+            return val in sub_loc
             
         if cond_expr:
             sub_val = ""
@@ -236,15 +236,12 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
                 sub_val = subscriber.name
             elif subscriber.custom_data and cond_expr in subscriber.custom_data:
                 sub_val = subscriber.custom_data[cond_expr]
-            return inner_content if bool(sub_val) else ""
+            return bool(sub_val)
             
-        return ""
+        return False
         
-    # Resolve nested conditional blocks innermost-first up to 10 nesting levels
-    for _ in range(10):
-        rendered, sub_count = linear_text.resolve_conditionals_once(rendered, evaluate_inline_condition)
-        if sub_count == 0:
-            break
+    # Resolve conditional blocks in one pass; nesting is supported at any depth
+    rendered = linear_text.resolve_conditionals(rendered, condition_holds)
     # Strip any unresolved conditional tags
     rendered = linear_text.strip_unresolved_tags(rendered)
 
