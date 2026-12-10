@@ -34,6 +34,7 @@ from routes.campaign_routes import (
 from security_utils import is_safe_mail_host, resolve_safe_mx_ips
 from suppression_service import add_suppression, get_suppressed_email_set, is_suppressed, normalize_email
 import auth
+import linear_text
 
 _gs_cache_lock = threading.Lock()
 _gs_cache_data = None
@@ -123,12 +124,13 @@ def html_to_text(html: str) -> str:
     if not html:
         return ""
     # Strip CSS/JS blocks and HTML comments before stripping tags
-    text = re.sub(r'<(style|script)\b[^>]*>.*?</\1>', '', html, flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(r'<!--.*?-->', '', text, flags=re.DOTALL)
+    # (linear-time scanners; the equivalent regexes backtracked polynomially)
+    text = linear_text.strip_style_script_blocks(html)
+    text = linear_text.strip_html_comments(text)
     # Replace block tags with newlines
-    text = re.sub(r'<(?:p|div|h\d|br|tr|li)[^>]*>', '\n', text, flags=re.IGNORECASE)
+    text = linear_text.block_tags_to_newlines(text)
     # Remove all other tags
-    text = re.sub(r'<[^>]+>', '', text)
+    text = linear_text.strip_all_tags(text)
     # Unescape HTML entities cleanly
     text = html_lib.unescape(text).replace('\xa0', ' ')
     # Collapse multiple consecutive newlines
