@@ -115,16 +115,6 @@
             return false;
         }
 
-        function _stripUnsafePreviewMarkup(html) {
-            return html
-                .replace(/<(script|iframe|object|embed|applet|base|form)\b[\s\S]*?(?:<\/\1\s*>|\/>)/gi, '')
-                .replace(/<\/?(script|iframe|object|embed|applet|base|form)\b[^>]*>/gi, '')
-                .replace(/<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)[^>]*>/gi, '')
-                .replace(/<link\b[^>]*rel\s*=\s*(?:"import"|'import'|import)[^>]*>/gi, '')
-                .replace(/\s(?:on[a-z0-9_-]+|srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-                .replace(/\s(href|src|action|xlink:href|poster)\s*=\s*(?:"\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^']*'|\s*(?:javascript\s*:|vbscript\s*:|data\s*:\s*text\/html)[^\s>]*)/gi, '');
-        }
-
         function sanitizeFullHtmlForPreview(rawHtml) {
             const s = String(rawHtml || '');
             if (!s) return '';
@@ -154,15 +144,9 @@
                 });
                 return '<!DOCTYPE html>' + doc.documentElement.outerHTML;
             }
-            // Regex fallback (no DOMParser): repeat until nothing changes so removed
-            // fragments can't splice together into a new tag or handler.
-            let out = _sanitizePreviewCssText(s);
-            for (let pass = 0; pass < 10; pass++) {
-                const next = _stripUnsafePreviewMarkup(out);
-                if (next === out) break;
-                out = next;
-            }
-            return out;
+            // Every browser this UI supports has DOMParser. Fail closed rather than
+            // fall back to regex-based HTML sanitizing, which can't be made complete.
+            return '';
         }
 
         function compileBlocksToHtml(blocks, customFooterHtml = null, isFooterMode = false) {

@@ -3,7 +3,6 @@ import logging
 import asyncio
 from datetime import datetime, timedelta
 import hmac
-import secrets
 import html as html_lib
 import smtplib
 import ssl
@@ -81,9 +80,22 @@ def get_cached_global_settings(force_refresh: bool = False) -> dict:
         finally:
             db.close()
 
-# Per-process key for SMTP pool cache keys, so a password change opens a new
-# connection without putting a plain password digest in the key.
-_POOL_KEY_SECRET = secrets.token_bytes(32)
+# SMTP pool keys carry a per-identity credential generation instead of a password
+# digest: when a tenant's SMTP password changes, the generation bumps and a fresh
+# authenticated connection is opened.
+_SMTP_CRED_GENERATIONS: dict[str, tuple[str, int]] = {}
+_SMTP_CRED_LOCK = threading.Lock()
+
+
+def _smtp_credential_generation(identity: str, password: str) -> int:
+    pw = password or ""
+    with _SMTP_CRED_LOCK:
+        entry = _SMTP_CRED_GENERATIONS.get(identity)
+        if entry is not None and hmac.compare_digest(entry[0].encode("utf-8"), pw.encode("utf-8")):
+            return entry[1]
+        generation = 0 if entry is None else entry[1] + 1
+        _SMTP_CRED_GENERATIONS[identity] = (pw, generation)
+        return generation
 
 _URL_TOKEN_RE = re.compile(r'https?://[^\s"\'<>]+')
 _UNSUB_TAIL_RE = re.compile(r'\d+/\d+(?:\?[^\s"\'<>]*)?')
@@ -381,8 +393,8 @@ def send_external_smtp(item: QueueItem, tenant: Tenant, body_html_override: str 
 
         msg_bytes, envelope_sender = _build_mime_message_and_envelope(item, tenant, body_html_override=body_html_override)
         use_reuse = global_settings.get("smtp_connection_reuse", True)
-        pw_sig = hmac.new(_POOL_KEY_SECRET, (password or "").encode("utf-8"), "sha256").hexdigest()[:12]
-        conn_key = f"{tenant.id or 0}:{host}:{port}:{username}:{pw_sig}:{bool(use_ssl)}:{bool(use_tls)}"
+        cred_gen = _smtp_credential_generation(f"{tenant.id or 0}:{host}:{port}:{username}", password)
+        conn_key = f"{tenant.id or 0}:{host}:{port}:{username}:g{cred_gen}:{bool(use_ssl)}:{bool(use_tls)}"
 
         if use_reuse:
             server = get_pooled_smtp(conn_key, host, port, use_ssl, use_tls, username, password)
