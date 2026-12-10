@@ -1984,5 +1984,45 @@ class PolyPressComprehensiveTests(unittest.TestCase):
             self.assertEqual(hconn.execute(text("SELECT schema_version FROM history_settings")).scalar(), db_mod.CURRENT_HISTORY_SCHEMA_VERSION)
 
 
+    # 19. Nested {% if %} blocks resolve at any depth in the real renderer
+    def test_19_nested_conditionals_in_render_email_template(self):
+        def render(tags, tmpl, subscriber_id=55):
+            sub = db_mod.Subscriber(id=55, email="a@example.net", name="Ann", tags=tags,
+                                    custom_data={"plan": "pro"})
+            out = campaign_routes.render_email_template(
+                body_html=tmpl, subscriber=sub, tracking_domain="https://mail.example.org",
+                campaign_id=10, subscriber_id=subscriber_id,
+            )
+            # drop the open-tracking pixel the renderer appends
+            return re.sub(r'<img src="https://mail\.example\.org/api/track/open/[^>]*>', "", out)
+
+        nested = (
+            '{% if tag contains "vip" %}<b>VIP</b>'
+            '{% if plan == "pro" %}<i>pro</i>{% if name == "Ann" %}<u>Ann</u>{% endif %}{% endif %}'
+            '<em>end-vip</em>{% endif %}<p>always</p>'
+        )
+        self.assertEqual(render(["vip"], nested), "<b>VIP</b><i>pro</i><u>Ann</u><em>end-vip</em><p>always</p>")
+        self.assertEqual(render([], nested), "<p>always</p>")
+
+        # Sibling blocks next to a nested block
+        sibs = '{% if tag contains "a" %}A{% if tag contains "b" %}B{% endif %}{% endif %}|{% if tag contains "b" %}b{% endif %}'
+        self.assertEqual(render(["a", "b"], sibs), "AB|b")
+        self.assertEqual(render(["b"], sibs), "|b")
+        self.assertEqual(render(["a"], sibs), "A|")
+
+        # More than the old ten-level limit
+        deep = '{% if true %}' * 12 + "core" + "{% endif %}" * 12
+        self.assertEqual(render([], deep), "core")
+
+        # Unbalanced input renders without raising and leaves no template tags behind
+        for broken in ('{% if true %}x', 'x{% endif %}y', '{% if true %}a{% if false_cond %}b'):
+            out = render([], broken)
+            self.assertNotIn("{%", out)
+
+        # A preview-visible conditional wrapping another conditional keeps both blocks
+        wrapped = ('<!-- start_conditional preview_visible="true" -->{% if tag contains "x" %}'
+                   '[{% if tag contains "y" %}Y{% endif %}]{% endif %}')
+        self.assertEqual(render([], wrapped, subscriber_id=0).replace("<!-- start_conditional preview_visible=\"true\" -->", ""), "[]")
+
 if __name__ == "__main__":
     unittest.main()
