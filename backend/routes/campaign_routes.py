@@ -11,6 +11,7 @@ import urllib.parse
 import database as db_mod
 from database import get_db, Campaign, SubscriberList, Subscriber, QueueItem, User, TrackingLog, GlobalSettings, Tenant, utcnow
 import auth
+import linear_text
 from analytics_service import (
     real_tracking_filter,
     normalize_tracking_url,
@@ -170,17 +171,11 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
 
     # For preview and test sends (subscriber_id is 0), bypass conditions of blocks marked visible in preview
     if subscriber_id == 0:
-        rendered = re.sub(
-            r'(<!--\s*start_conditional\s+.*?preview_visible="true".*?-->\s*){%\s*if\s+(.*?)\s*%}',
-            r'\1{% if show_in_preview %}',
-            rendered,
-            flags=re.IGNORECASE
-        )
+        rendered = linear_text.bypass_preview_conditions(rendered)
 
     # Evaluate conditional logic blocks BEFORE substituting subscriber merge tags
-    def evaluate_inline_condition(match):
-        cond_expr = match.group(1).strip()
-        inner_content = match.group(2)
+    def evaluate_inline_condition(condition: str, inner_content: str) -> str:
+        cond_expr = condition.strip()
         
         if cond_expr.lower() in ("true", "show_in_preview"):
             return inner_content
@@ -246,16 +241,12 @@ def render_email_template(body_html: str, subscriber: Subscriber, tracking_domai
         return ""
         
     # Resolve nested conditional blocks innermost-first up to 10 nesting levels
-    innermost_if_re = re.compile(
-        r'\{%\s*if\s+(.*?)\s*%\}((?:(?!\{%\s*if\b).)*?)\{%\s*endif\s*%\}',
-        flags=re.DOTALL | re.IGNORECASE,
-    )
     for _ in range(10):
-        rendered, sub_count = innermost_if_re.subn(evaluate_inline_condition, rendered)
+        rendered, sub_count = linear_text.resolve_conditionals_once(rendered, evaluate_inline_condition)
         if sub_count == 0:
             break
     # Strip any unresolved conditional tags
-    rendered = re.sub(r'\{%.*?%\}', '', rendered)
+    rendered = linear_text.strip_unresolved_tags(rendered)
 
     # Lookup map for subscriber merge fields
     merge_values: dict[str, str] = {
