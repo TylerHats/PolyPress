@@ -68,7 +68,7 @@ docker compose up -d
 
 Open http://localhost:8000 in your browser to go through the First-Open setup wizard.
 
-> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub as `tylerhats/polypress:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
+> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/polypress`) and GitHub Container Registry (`ghcr.io/tylerhats/polypress`) with the same tags: `:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
 ---
 
