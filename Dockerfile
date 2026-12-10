@@ -17,11 +17,12 @@ ENV POLYPRESS_COMMIT=${POLYPRESS_COMMIT}
 # Set the working directory in the container
 WORKDIR /app
 
-# Upgrade system packages and install dependencies (Git for self-updating and su-exec for non-root privilege drop)
+# Upgrade system packages and install dependencies (Git for self-updating and su-exec for non-root privilege drop).
+# nghttp2-libs (pulled in by git -> libcurl) comes from the stable Alpine repo: 3.25 ships 1.71.0-r0, which already
+# includes the fix for CVE-2026-58055 (fixed in 1.70.0-r0), so no edge-repository override is needed.
 RUN apk update && \
     apk upgrade --no-cache && \
-    apk add --no-cache git su-exec && \
-    (apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/main 'nghttp2-libs>=1.70.0-r0' || true)
+    apk add --no-cache git su-exec
 
 # Copy requirements, upgrade pip, and install dependencies
 COPY backend/requirements.txt /app/backend/requirements.txt

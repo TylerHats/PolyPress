@@ -70,6 +70,25 @@ Open http://localhost:8000 in your browser to go through the First-Open setup wi
 
 ---
 
+## ⚙️ Additional Environment Variables
+
+Core secrets and proxy settings (`POLYPRESS_MASTER_KEY`, `JWT_SECRET_KEY`, `CORS_ALLOW_ORIGINS`, `FORWARDED_ALLOW_IPS`) are covered in [DOCKER_README.md](DOCKER_README.md) and the [Installation & Setup Wiki](https://github.com/TylerHats/PolyPress/wiki/Installation-and-Setup). These optional variables are also read by the code:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | `sqlite:///<BASE_DIR>/polypress.db` (the directory containing `database.py`, i.e. `backend/`) (`sqlite:////app/data/polypress.db` in the bundled `docker-compose.yml`) | SQLAlchemy URL of the main database. Backup, restore and the history database path logic are SQLite-aware (see below). |
+| `HISTORY_DATABASE_URL` | `polypress_history.db` in the same directory as the main SQLite database | SQLAlchemy URL of the separate **history database** (historical analytics metrics). Backups include it as `polypress_history.db`, and restore writes it back to the path resolved from this variable, so if you override it, set it identically on every restart and every restore target. Non-SQLite URLs are accepted by the engine, but backup export/restore only handles SQLite files. |
+| `POLYPRESS_MAX_BACKUP_MB` | `512` | Maximum size, in megabytes, of a backup `.zip` accepted by the restore **upload** endpoint (`POST /api/admin/backups/restore`). Larger uploads are rejected with HTTP 413 while streaming, so raise it only if your legitimate backups exceed 512 MB (e.g. large uploaded branding assets). It does not limit backups created by the scheduler or export. |
+| `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED` | unset (falls back to the **Require Verified Email Claim** toggle in Global Host Settings, which is **off by default**) | **Security-relevant.** `true`/`1`/`yes` forces the OIDC callback to reject any login whose userinfo does not contain `email_verified: true`; `false`/`0`/`no` forces it off; any other value defers to the admin toggle. The environment variable always overrides the toggle. |
+
+### 🔐 Why `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED` matters
+
+PolyPress identifies OIDC users **by their email address**: a successful login is matched case-insensitively to an existing non-local PolyPress user with that email (inheriting their role and tenants), or a new user/tenant is auto-provisioned from the email's domain. If your identity provider lets people register or change their email **without verifying it**, an attacker could sign in with an unverified claim for someone else's address and be treated as that person (account takeover), or slip past the allowed-domain list.
+
+*   Set `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED=true` (recommended for any provider that allows self-registration, such as social/public IdPs, or whenever you are unsure).
+*   Make sure your provider actually returns `email_verified` in the **userinfo endpoint** response; when enforcement is on, a missing claim is treated as "not verified" and the login is refused with `error=email_not_verified`.
+*   Leaving it off is only reasonable when your provider is a closed directory (e.g. Authentik/Keycloak where admins create users and emails are trusted), and you combine it with the **Allowed Domains** list.
+
 ## 🧹 Clean Uninstallation
 To cleanly stop background services, delete Python virtual environment packages, and optionally purge data folders, run:
 ```bash

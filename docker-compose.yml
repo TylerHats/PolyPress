@@ -19,4 +19,7 @@ services:
       # - JWT_SECRET_KEY=<generate a strong random 64-char secret>
       # - FORWARDED_ALLOW_IPS=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16  # Default proxy allowlist; tighten to exact proxy IP if needed
       # - CORS_ALLOW_ORIGINS=https://your-domain.example.com
+      # - POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED=true  # Recommended when using OIDC SSO: reject logins without email_verified=true
+      # - POLYPRESS_MAX_BACKUP_MB=512  # Max backup .zip size accepted by restore upload
+      # - HISTORY_DATABASE_URL=sqlite:////app/data/polypress_history.db  # Defaults to next to the main DB
     restart: unless-stopped

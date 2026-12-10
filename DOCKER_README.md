@@ -86,6 +86,10 @@ To ensure your database and assets are not lost when updating or restarting the 
 *   `POLYPRESS_ALLOW_LOCAL_MAIL=true`: Permit loopback SMTP/IMAP relay hosts (`127.0.0.1`, `::1`).
 *   `POLYPRESS_ALLOW_PRIVATE_WEBHOOKS=true`: Permit private/loopback targets for outbound webhook subscriptions and external backup URLs.
 *   `POLYPRESS_ALLOW_PRIVATE_MX=true`: Permit private/loopback MX targets in Direct Send mode (off by default).
+*   `DATABASE_URL`: SQLAlchemy URL of the main database (`sqlite:////app/data/polypress.db` in the bundled compose file).
+*   `HISTORY_DATABASE_URL`: SQLAlchemy URL of the separate analytics history database (`historical_metrics`). Defaults to `polypress_history.db` next to the main SQLite database (inside `/app/data`). If you override it, keep it on a mounted volume; backups and restores use the path it resolves to.
+*   `POLYPRESS_MAX_BACKUP_MB`: Maximum size in MB of a backup `.zip` accepted by the restore upload endpoint (default `512`; larger uploads get HTTP 413).
+*   `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED`: **Security-relevant.** `true` makes OIDC login fail unless the provider's userinfo contains `email_verified: true`; `false` disables the check; unset defers to the **Require Verified Email Claim** admin toggle (off by default). PolyPress maps OIDC logins to users **by email address**, so with this off an unverified/self-asserted email at your identity provider can be used to sign in as an existing user or bypass the allowed-domain list. Recommended: `true` unless your provider is a closed, admin-managed directory that always sets `email_verified`.
 
 ---
 
