@@ -44,7 +44,7 @@ graph TD
 
 ### 1. Requirements
 *   **OS**: Linux (Ubuntu/Debian recommended).
-*   **Python**: Version 3.10 or higher.
+*   **Python**: Version 3.11 or higher (the pinned FastAPI, Uvicorn and SQLAlchemy releases require 3.11+; the Docker image uses Python 3.14).
 *   **Docker** (Optional for multi-arch container deployments).
 
 ### 2. Automated Bootstrap Installation

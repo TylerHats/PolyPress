@@ -9,6 +9,16 @@ This repository hosts the official Docker image (`v1.11.3`) for PolyPress.
 *   `linux/amd64`
 *   `linux/arm64`
 
+### Image Tags
+
+Images are published to Docker Hub (`tylerhats/polypress`) and GitHub Container Registry (`ghcr.io/tylerhats/polypress`) with the same tags:
+
+*   `v1.11.3`: exact release
+*   `v1.11` and `v1`: track the latest patch / minor release
+*   `latest`: latest stable release
+
+Pre-releases only get their exact version tag.
+
 ---
 
 ## Quickstart (Docker Compose)
