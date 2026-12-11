@@ -9,7 +9,7 @@ echo "==========================================="
 
 # Check Python version
 if ! command -v python3 &> /dev/null; then
-    echo "Error: python3 is not installed. Please install Python 3.8+."
+    echo "Error: python3 is not installed. Please install Python 3.11+."
     exit 1
 fi
 
