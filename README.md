@@ -4,6 +4,13 @@
   <img src="branding/logo.png" alt="PolyPress Logo" width="220" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/TylerHats/PolyPress/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/PolyPress?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
+  <a href="https://github.com/TylerHats/PolyPress/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/PolyPress/ci.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
+  <a href="https://hub.docker.com/r/tylerhats/polypress"><img src="https://img.shields.io/docker/pulls/tylerhats/polypress?style=flat-square&labelColor=11161F&label=Docker%20pulls&color=2563EB&logo=docker" alt="Docker Hub pulls" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/PolyPress?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
+</p>
+
 **PolyPress** is a self-hosted, multi-tenant email newsletter platform and direct MTA. Designed as a privacy-first alternative to commercial SaaS tools, it features MultiFernet encryption at rest for stored credentials, HMAC-signed VERP bounce correlation with a tenant-wide global suppression list, durable webhook queues with replay-resistant signatures, a pre-flight deliverability linter, HttpOnly cookie + CSRF session protection, OIDC single sign-on, multi-domain SMTP connection pooling, automated bot/security scanner filtering, and non-root multi-arch Docker images.
 
 ---
