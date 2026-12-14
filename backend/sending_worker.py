@@ -267,6 +267,10 @@ def parse_smtp_exception(e: Exception) -> tuple[bool, int, str, bool]:
         is_transient = True
         code = 421
         msg = f"SMTP Server Disconnected: {str(e)}"
+    elif isinstance(e, ssl.SSLError):
+        is_transient = True
+        code = 454
+        msg = f"TLS / SSL Handshake Error: {str(e)}"
     elif isinstance(e, (socket.timeout, TimeoutError, ConnectionRefusedError, ConnectionResetError, OSError)):
         is_transient = True
         code = 408
@@ -441,6 +445,15 @@ def send_external_smtp(item: QueueItem, tenant: Tenant, body_html_override: str 
         return False, is_transient, code, msg, is_recipient_bounce
 
 
+def _build_direct_mta_tls_context(opportunistic: bool) -> ssl.SSLContext:
+    """Build SSL context for port 25 MX STARTTLS (opportunistic unverified vs strict verification)."""
+    ctx = ssl.create_default_context()
+    if opportunistic:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
 def send_direct_mta(item: QueueItem, tenant: Tenant, body_html_override: str = None) -> tuple[bool, bool, int, str, bool]:
     try:
         domain = item.email.split("@")[-1]
@@ -450,6 +463,8 @@ def send_direct_mta(item: QueueItem, tenant: Tenant, body_html_override: str = N
 
         msg_bytes, envelope_sender = _build_mime_message_and_envelope(item, tenant, body_html_override=body_html_override)
         helo_domain = get_cached_global_settings().get("mail_server_identity") or (tenant.dkim_domain or "polypress.local")
+        raw_opp = getattr(tenant, "direct_send_opportunistic_tls", True)
+        opportunistic_tls = True if raw_opp is None else bool(raw_opp)
 
         connected = False
         last_err = None
@@ -471,7 +486,7 @@ def send_direct_mta(item: QueueItem, tenant: Tenant, body_html_override: str = N
                     server.ehlo(helo_domain)
                     if server.has_extn('STARTTLS'):
                         try:
-                            server.starttls(context=ssl.create_default_context())
+                            server.starttls(context=_build_direct_mta_tls_context(opportunistic_tls))
                             server.ehlo(helo_domain)
                         except ssl.SSLError as tls_err:
                             raise tls_err

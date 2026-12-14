@@ -2698,6 +2698,118 @@ class PolyPressComprehensiveTests(unittest.TestCase):
             app_js = f.read()
         self.assertIn("/api/tenants/my/retry-failed-logs", app_js)
 
+    def test_24_direct_send_opportunistic_tls_setting_and_ssl_error_classification(self):
+        import ssl
+
+        ids = self._seed_two_tenants()
+        client = TestClient(main_mod.app)
+        hdr1 = self._auth_headers("admin1@alpha.example.org")
+        hdr_sa = self._auth_headers("super@example.org")
+
+        # 1. Defaults to True and persists via /api/tenants/my and /api/tenants/{id}
+        r_get = client.get("/api/tenants/my", headers=hdr1)
+        self.assertEqual(r_get.status_code, 200)
+        self.assertIs(r_get.json()["direct_send_opportunistic_tls"], True)
+
+        r_put_false = client.put("/api/tenants/my", headers=hdr1, json={"direct_send_opportunistic_tls": False})
+        self.assertEqual(r_put_false.status_code, 200)
+        self.assertIs(client.get("/api/tenants/my", headers=hdr1).json()["direct_send_opportunistic_tls"], False)
+
+        r_sa_true = client.put(f"/api/tenants/{ids['t1']}", headers=hdr_sa, json={"direct_send_opportunistic_tls": True})
+        self.assertEqual(r_sa_true.status_code, 200)
+        self.assertIs(r_sa_true.json()["direct_send_opportunistic_tls"], True)
+
+        # 2. send_direct_mta uses unverified opportunistic SSLContext when enabled, strict SSLContext when disabled
+        db = db_mod.SessionLocal()
+        try:
+            t1 = db.query(db_mod.Tenant).filter(db_mod.Tenant.id == ids["t1"]).first()
+            t1.direct_send = True
+            t1.direct_send_opportunistic_tls = True
+            db.commit()
+            item = db_mod.QueueItem(
+                id=0, tenant_id=t1.id, campaign_id=ids["camp1"], subscriber_id=ids["sub1"],
+                email="user@zoominternet.net", subject="Hello", body_html="<p>Hi</p>",
+            )
+
+            mock_srv_opp = MagicMock()
+            mock_srv_opp.has_extn.return_value = True
+            with patch("sending_worker.get_mx_records", return_value=["mx.armstrong.syn-alias.com"]), \
+                 patch("sending_worker.resolve_safe_mx_ips", return_value=(True, "ok", ["93.184.216.34"])), \
+                 patch("sending_worker.smtplib.SMTP", return_value=mock_srv_opp):
+                ok_opp, _tr, code_opp, _msg_opp, _b = sending_worker.send_direct_mta(item, t1)
+                self.assertTrue(ok_opp)
+                self.assertEqual(code_opp, 250)
+                opp_ctx = mock_srv_opp.starttls.call_args.kwargs["context"]
+                self.assertFalse(opp_ctx.check_hostname)
+                self.assertEqual(opp_ctx.verify_mode, ssl.CERT_NONE)
+
+            t1.direct_send_opportunistic_tls = False
+            db.commit()
+            mock_srv_strict = MagicMock()
+            mock_srv_strict.has_extn.return_value = True
+            with patch("sending_worker.get_mx_records", return_value=["mx.armstrong.syn-alias.com"]), \
+                 patch("sending_worker.resolve_safe_mx_ips", return_value=(True, "ok", ["93.184.216.34"])), \
+                 patch("sending_worker.smtplib.SMTP", return_value=mock_srv_strict):
+                ok_strict, _tr, code_strict, _msg_strict, _b = sending_worker.send_direct_mta(item, t1)
+                self.assertTrue(ok_strict)
+                self.assertEqual(code_strict, 250)
+                strict_ctx = mock_srv_strict.starttls.call_args.kwargs["context"]
+                self.assertTrue(strict_ctx.check_hostname)
+                self.assertEqual(strict_ctx.verify_mode, ssl.CERT_REQUIRED)
+
+            # 3. send_external_smtp always enforces strict verification even when direct_send_opportunistic_tls=True
+            t1.direct_send_opportunistic_tls = True
+            t1.smtp_host = "93.184.216.34"
+            t1.smtp_port = 587
+            t1.smtp_use_ssl = False
+            t1.smtp_use_tls = True
+            db.commit()
+
+            sending_worker.thread_local.smtp_conns = {}
+            mock_srv_relay = MagicMock()
+            with patch("sending_worker.is_safe_mail_host", return_value=(True, "ok")), \
+                 patch("sending_worker.smtplib.SMTP", return_value=mock_srv_relay):
+                ok_relay, _tr, _code, _msg, _b = sending_worker.send_external_smtp(item, t1)
+                self.assertTrue(ok_relay)
+                relay_ctx = mock_srv_relay.starttls.call_args.kwargs["context"]
+                self.assertTrue(relay_ctx.check_hostname)
+                self.assertEqual(relay_ctx.verify_mode, ssl.CERT_REQUIRED)
+            sending_worker.thread_local.smtp_conns = {}
+        finally:
+            db.close()
+
+        # 4. parse_smtp_exception classifies ssl.SSLError cleanly as transient TLS error (454)
+        is_trans, code, msg, is_bounce = sending_worker.parse_smtp_exception(
+            ssl.SSLCertVerificationError("Hostname mismatch, certificate is not valid for 'mx.armstrong.syn-alias.com'")
+        )
+        self.assertTrue(is_trans)
+        self.assertEqual(code, 454)
+        self.assertIn("TLS / SSL Handshake Error", msg)
+        self.assertFalse(is_bounce)
+
+        # 5. POST /api/tenants/test-smtp forwards direct_send_opportunistic_tls from payload
+        captured_tenants = []
+        def _fake_test_direct(item_arg, tenant_arg):
+            captured_tenants.append(tenant_arg.direct_send_opportunistic_tls)
+            return True, True, 250, "Sent successfully", False
+
+        with patch("sending_worker.send_direct_mta", side_effect=_fake_test_direct):
+            r_test = client.post(
+                "/api/tenants/test-smtp",
+                headers=hdr1,
+                json={"test_email": "probe@example.net", "direct_send": True, "direct_send_opportunistic_tls": False},
+            )
+            self.assertEqual(r_test.status_code, 200, r_test.text)
+        self.assertEqual(captured_tenants, [False])
+
+        # 6. Sending Settings UI & JS wire direct_send_opportunistic_tls
+        with open(os.path.join(BACKEND_DIR, "static", "templates", "settings.html"), "r", encoding="utf-8") as f:
+            settings_html = f.read()
+        self.assertIn("direct_send_opportunistic_tls", settings_html)
+        with open(os.path.join(BACKEND_DIR, "static", "app.js"), "r", encoding="utf-8") as f:
+            app_js = f.read()
+        self.assertIn("direct_send_opportunistic_tls", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

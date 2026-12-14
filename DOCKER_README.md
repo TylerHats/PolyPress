@@ -2,7 +2,7 @@
 
 PolyPress is a self-hosted, multi-tenant email newsletter platform and direct MTA featuring high-throughput multi-domain SMTP connection pooling, automated bot/security scanner protection, MultiFernet encryption at rest for stored credentials, HMAC-signed VERP bounce correlation with a tenant-wide global suppression list, durable outbound webhooks with replay-resistant signatures, a pre-flight deliverability linter, a visual block designer, outbox queue management, and a non-root (`UID 1000`) multi-arch container runtime.
 
-This repository hosts the official Docker image (`v1.12.0`) for PolyPress.
+This repository hosts the official Docker image (`v1.13.0`) for PolyPress.
 
 ### Supported Platforms
 
@@ -13,8 +13,8 @@ This repository hosts the official Docker image (`v1.12.0`) for PolyPress.
 
 Images are published to Docker Hub (`tylerhats/polypress`) and GitHub Container Registry (`ghcr.io/tylerhats/polypress`) with the same tags:
 
-*   `v1.12.0`: exact release
-*   `v1.12` and `v1`: track the latest patch / minor release
+*   `v1.13.0`: exact release
+*   `v1.13` and `v1`: track the latest patch / minor release
 *   `latest`: latest stable release
 
 Pre-releases only get their exact version tag.

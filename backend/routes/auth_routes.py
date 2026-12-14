@@ -68,6 +68,7 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
         smtp_use_ssl=payload.get("smtp_use_ssl", False),
         smtp_use_tls=payload.get("smtp_use_tls", True),
         direct_send=payload.get("direct_send", False),
+        direct_send_opportunistic_tls=bool(payload.get("direct_send_opportunistic_tls", True)),
         dkim_domain=payload.get("dkim_domain") or domain,
         dkim_selector=payload.get("dkim_selector", "polypress"),
         mta_from_prefix=payload.get("mta_from_prefix", "noreply"),

@@ -92,6 +92,11 @@ def _serialize_tenant_safe(t: Tenant) -> dict:
         "smtp_use_ssl": t.smtp_use_ssl,
         "smtp_use_tls": t.smtp_use_tls,
         "direct_send": t.direct_send,
+        "direct_send_opportunistic_tls": bool(
+            getattr(t, "direct_send_opportunistic_tls", True)
+            if getattr(t, "direct_send_opportunistic_tls", None) is not None
+            else True
+        ),
         "dkim_domain": t.dkim_domain,
         "dkim_selector": t.dkim_selector,
         "dkim_public_key": t.dkim_public_key,
@@ -250,6 +255,7 @@ def create_tenant(payload: dict = Body(...), db: Session = Depends(get_db), curr
         smtp_use_ssl=payload.get("smtp_use_ssl", False),
         smtp_use_tls=payload.get("smtp_use_tls", True),
         direct_send=payload.get("direct_send", False),
+        direct_send_opportunistic_tls=bool(payload.get("direct_send_opportunistic_tls", True)),
         dkim_domain=payload.get("dkim_domain"),
         dkim_selector=payload.get("dkim_selector", "polypress"),
         mta_from_prefix=payload.get("mta_from_prefix", "noreply"),
@@ -451,6 +457,8 @@ def update_my_tenant(payload: dict = Body(...), db: Session = Depends(get_db), c
     tenant.smtp_use_tls = payload.get("smtp_use_tls", tenant.smtp_use_tls)
     
     tenant.direct_send = payload.get("direct_send", tenant.direct_send)
+    if "direct_send_opportunistic_tls" in payload and payload["direct_send_opportunistic_tls"] is not None:
+        tenant.direct_send_opportunistic_tls = bool(payload["direct_send_opportunistic_tls"])
     tenant.dkim_domain = payload.get("dkim_domain", tenant.dkim_domain)
     tenant.dkim_selector = payload.get("dkim_selector", tenant.dkim_selector)
     tenant.mta_from_prefix = payload.get("mta_from_prefix", tenant.mta_from_prefix)
@@ -546,6 +554,11 @@ def test_smtp_settings(payload: dict = Body(...), db: Session = Depends(get_db),
     smtp_use_tls = payload.get("smtp_use_tls", db_tenant.smtp_use_tls if db_tenant else True)
     
     direct_send = payload.get("direct_send", db_tenant.direct_send if db_tenant else False)
+    db_opp_tls = getattr(db_tenant, "direct_send_opportunistic_tls", True) if db_tenant else True
+    if db_opp_tls is None:
+        db_opp_tls = True
+    raw_opp_tls = payload.get("direct_send_opportunistic_tls", db_opp_tls)
+    direct_send_opportunistic_tls = True if raw_opp_tls is None else bool(raw_opp_tls)
     if not direct_send and smtp_host:
         is_safe, reason = is_safe_mail_host(smtp_host)
         if not is_safe:
@@ -566,6 +579,7 @@ def test_smtp_settings(payload: dict = Body(...), db: Session = Depends(get_db),
         smtp_use_ssl=smtp_use_ssl,
         smtp_use_tls=smtp_use_tls,
         direct_send=direct_send,
+        direct_send_opportunistic_tls=direct_send_opportunistic_tls,
         dkim_selector=dkim_selector,
         dkim_domain=dkim_domain,
         dkim_private_key=dkim_private_key,
@@ -782,6 +796,11 @@ def test_imap_loopback_send(payload: dict = Body(...), db: Session = Depends(get
     smtp_use_ssl = payload.get("smtp_use_ssl", db_tenant.smtp_use_ssl)
     smtp_use_tls = payload.get("smtp_use_tls", db_tenant.smtp_use_tls)
     direct_send = payload.get("direct_send", db_tenant.direct_send)
+    db_opp_tls = getattr(db_tenant, "direct_send_opportunistic_tls", True)
+    if db_opp_tls is None:
+        db_opp_tls = True
+    raw_opp_tls = payload.get("direct_send_opportunistic_tls", db_opp_tls)
+    direct_send_opportunistic_tls = True if raw_opp_tls is None else bool(raw_opp_tls)
     dkim_selector = payload.get("dkim_selector") or db_tenant.dkim_selector or "polypress"
     dkim_domain = payload.get("dkim_domain") or db_tenant.dkim_domain
     dkim_private_key = payload.get("dkim_private_key") or db_tenant.dkim_private_key
@@ -799,6 +818,7 @@ def test_imap_loopback_send(payload: dict = Body(...), db: Session = Depends(get
         smtp_use_ssl=smtp_use_ssl,
         smtp_use_tls=smtp_use_tls,
         direct_send=direct_send,
+        direct_send_opportunistic_tls=direct_send_opportunistic_tls,
         mta_from_prefix=mta_from_prefix,
         dkim_selector=dkim_selector,
         dkim_domain=dkim_domain,
@@ -1388,6 +1408,8 @@ def update_tenant(tenant_id: int, payload: dict = Body(...), db: Session = Depen
         tenant.dkim_domain = payload["dkim_domain"]
     if "direct_send" in payload:
         tenant.direct_send = payload["direct_send"]
+    if "direct_send_opportunistic_tls" in payload and payload["direct_send_opportunistic_tls"] is not None:
+        tenant.direct_send_opportunistic_tls = bool(payload["direct_send_opportunistic_tls"])
         
     for field in ["smtp_host", "smtp_username", "smtp_use_ssl", "smtp_use_tls", "dkim_selector", "mta_from_prefix", "imap_host", "imap_username", "imap_use_ssl", "imap_delete_processed", "bounce_email", "double_opt_in_subject", "double_opt_in_body_blocks", "double_opt_in_body_html", "email_footer_blocks", "email_footer_html", "sending_ip_override"]:
         if field in payload:

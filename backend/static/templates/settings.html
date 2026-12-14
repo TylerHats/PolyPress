@@ -89,6 +89,15 @@
                                         <input type="text" x-model="tenant.dkim_selector" placeholder="polypress">
                                     </div>
 
+                                    <div class="toggle-field" style="margin: 2px 0 4px 0;">
+                                        <input type="checkbox" id="direct_send_opportunistic_tls" x-model="tenant.direct_send_opportunistic_tls" style="display:none;">
+                                        <div class="toggle-switch" @click="tenant.direct_send_opportunistic_tls = !tenant.direct_send_opportunistic_tls"></div>
+                                        <div>
+                                            <div style="font-weight:600;">Opportunistic TLS (Standard Port 25 MTA)</div>
+                                            <div style="font-size: 11px; color: var(--text-muted);">Encrypt port 25 MX connections via STARTTLS without failing on mismatched or self-signed recipient MX certificates (standard MTA behavior, like Postfix <code>may</code>). Turn off to require strict CA and hostname verification.</div>
+                                        </div>
+                                    </div>
+
                                     
                                     <!-- DKIM Keys rendering block -->
                                     <div style="background: rgba(0,0,0,0.25); border: 1px solid var(--border-glass); border-radius: 8px; padding: 16px;">

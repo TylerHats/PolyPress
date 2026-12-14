@@ -386,6 +386,7 @@ class Tenant(Base):
     
     # Direct Send (MTA) & DKIM
     direct_send = Column(Boolean, default=False)
+    direct_send_opportunistic_tls = Column(Boolean, default=True)
     dkim_selector = Column(String, default="polypress")
     dkim_domain = Column(String, nullable=True)
     dkim_private_key = Column(EncryptedText, nullable=True)
