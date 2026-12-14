@@ -77,6 +77,32 @@
                                      <input type="url" x-model="globalSettings.public_url" placeholder="https://newsletter.yourdomain.com">
                                      <span style="font-size: 11px; color: var(--text-muted);">Required for outbound tracking and opt-in validation links.</span>
                                  </div>
+                                 <div class="field" style="padding: 12px; border: 1px solid var(--border-glass); border-radius: 10px; background: rgba(255,255,255,0.02);">
+                                     <label>Trusted Reverse Proxies (IPs / CIDRs / Presets)</label>
+                                     <span x-show="globalSettings.trusted_proxy_env_locked" style="font-size: 11px; color: #fbbf24; display: block; margin-bottom: 6px;">
+                                         Note: An environment variable (POLYPRESS_TRUSTED_PROXIES / FORWARDED_ALLOW_IPS) overrides this database value at runtime.
+                                     </span>
+                                     <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">
+                                         <button type="button" @click="globalSettings.trusted_proxy_ips = '127.0.0.1,::1'" class="btn btn-secondary btn-sm">Direct / Loopback</button>
+                                         <button type="button" @click="globalSettings.trusted_proxy_ips = 'uniquelocal'" class="btn btn-secondary btn-sm">Docker / Private (uniquelocal)</button>
+                                         <button type="button" @click="runProxyCheck('admin', true)" class="btn btn-secondary btn-sm">Use Detected Subnet</button>
+                                     </div>
+                                     <input type="text" x-model="globalSettings.trusted_proxy_ips" placeholder="127.0.0.1,::1 or uniquelocal">
+                                     <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px;">
+                                         <button type="button" @click="runProxyCheck('admin', false)" :disabled="proxyCheckState.testing" class="btn btn-secondary btn-sm">
+                                             <span x-text="proxyCheckState.testing ? 'Testing...' : 'Test Proxy Setup'"></span>
+                                         </button>
+                                         <span style="font-size: 11px; color: var(--text-secondary);" x-show="proxyCheckState.result" x-text="proxyCheckState.result ? (proxyCheckState.result.verdict.toUpperCase() + ' — Peer: ' + proxyCheckState.result.peerIp + ' → Client: ' + proxyCheckState.result.resolvedClientIp) : ''"></span>
+                                     </div>
+                                     <div x-show="proxyCheckState.error" style="font-size: 11px; color: #f87171; margin-top: 6px;" x-text="proxyCheckState.error"></div>
+                                     <template x-if="proxyCheckState.result?.checks">
+                                         <div style="margin-top: 6px; display: flex; flex-direction: column; gap: 3px; font-size: 11px;">
+                                             <template x-for="chk in proxyCheckState.result.checks" :key="chk.id">
+                                                 <div :style="chk.status === 'fail' ? 'color:#f87171' : (chk.status === 'warn' ? 'color:#fbbf24' : 'color:#4ade80')" x-text="'[' + chk.status.toUpperCase() + '] ' + chk.label + ': ' + chk.detail"></div>
+                                             </template>
+                                         </div>
+                                     </template>
+                                 </div>
                                  <div class="field">
                                      <label>Mail Server HELO/EHLO Identity (Optional)</label>
                                      <input type="text" x-model="globalSettings.mail_server_identity" placeholder="mail.yourdomain.com">

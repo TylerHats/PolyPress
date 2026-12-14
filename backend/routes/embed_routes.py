@@ -9,6 +9,7 @@ import urllib.parse
 import database as db_mod
 from database import get_db, SubscriberList, Subscriber, Campaign, Tenant, GlobalSettings
 import auth
+import proxy_utils
 import json
 import secrets
 from security_utils import embed_rate_limiter, sanitize_custom_page_html, CUSTOM_PAGE_CSP_HEADER, safe_http_request
@@ -445,6 +446,12 @@ def get_embed_subscribe(
     return HTMLResponse(content=html)
 
 
+def _suppression_reason_text(suppression_reason: str) -> str:
+    if suppression_reason == "manual":
+        return "an administrative suppression"
+    return f"a previous {html_lib.escape(suppression_reason.replace('_', ' '))}"
+
+
 @router.post("/subscribe/{list_id}/submit", response_class=HTMLResponse)
 async def post_embed_subscribe(
     list_id: int,
@@ -459,7 +466,7 @@ async def post_embed_subscribe(
     align: str = "center",
     db: Session = Depends(get_db),
 ):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     if not embed_rate_limiter.check_and_record(f"embed:{client_ip}:{list_id}", 20, 60):
         return HTMLResponse("<h2>Too many subscription attempts. Please try again shortly.</h2>", status_code=429)
 
@@ -497,15 +504,16 @@ async def post_embed_subscribe(
                 if form_val is not None:
                     custom_data[key] = form_val
                 
-    # Global suppression check: never reactivate hard-bounced or complained addresses via public form
+    # Global suppression check: never reactivate hard-bounced, complained, or manually blocked addresses via public form
     suppressed_map = get_suppressed_email_map(db, sub_list.tenant_id)
     suppression_reason = suppressed_map.get(normalize_email(email))
-    if suppression_reason in ("hard_bounce", "complaint"):
+    if suppression_reason and suppression_reason != "unsubscribe":
         style_block = get_html_style(
             theme=theme, accent=accent, bg=bg, text_color=text_color,
             card=card, compact=compact, align=align,
         )
-        msg_html = f"""<!DOCTYPE html><html><head><title>Subscription Blocked</title>{style_block}</head><body><div class="card" style="text-align:center;"><h2>Unable to Subscribe</h2><p style="font-size:14px;color:#94a3b8;line-height:1.5;">This email address cannot be subscribed because it is suppressed due to a previous {html_lib.escape(suppression_reason.replace('_', ' '))}.</p></div>{get_autoresize_script()}</body></html>"""
+        reason_text = _suppression_reason_text(suppression_reason)
+        msg_html = f"""<!DOCTYPE html><html><head><title>Subscription Blocked</title>{style_block}</head><body><div class="card" style="text-align:center;"><h2>Unable to Subscribe</h2><p style="font-size:14px;color:#94a3b8;line-height:1.5;">This email address cannot be subscribed because it is suppressed due to {reason_text}.</p></div>{get_autoresize_script()}</body></html>"""
         return HTMLResponse(content=msg_html, status_code=200)
 
     # Double Opt-In settings check
@@ -515,7 +523,7 @@ async def post_embed_subscribe(
     
     existing = db.query(Subscriber).filter(
         Subscriber.list_id == list_id,
-        Subscriber.email == email,
+        func.lower(Subscriber.email) == normalize_email(email),
         Subscriber.tenant_id == sub_list.tenant_id
     ).first()
     
@@ -540,20 +548,25 @@ async def post_embed_subscribe(
             source_tag=tag
         )
         db.add(sub)
-        db.commit()
-        db.refresh(sub)
+        db.flush()
         subscriber_id = sub.id
-        
+
+    if not is_double_optin and suppression_reason == "unsubscribe":
+        remove_suppression(db, sub_list.tenant_id, email, only_reasons={"unsubscribe"})
+
     db.commit()
+    if not existing:
+        db.refresh(sub)
     
     sub_obj = existing if existing else sub
     if status_state == "active":
         from location_helper import log_subscriber_activity
+        req_ip_or_none = None if client_ip == "unknown" else client_ip
         log_subscriber_activity(
             db=db,
             tenant_id=sub_list.tenant_id,
             subscriber_id=subscriber_id,
-            ip_address=request.client.host if request.client else None,
+            ip_address=req_ip_or_none,
             user_agent=request.headers.get("user-agent", "")
         )
         from automation_worker import trigger_automation_on_list_join
@@ -672,17 +685,45 @@ def confirm_optin(token: str, request: Request, db: Session = Depends(get_db)):
         """
         return HTMLResponse(content=html, status_code=400)
         
+    suppression_reason = get_suppressed_email_map(db, subscriber.tenant_id).get(
+        normalize_email(subscriber.email)
+    )
+    if suppression_reason and suppression_reason != "unsubscribe":
+        subscriber.double_opt_in_token = None
+        db.commit()
+        reason_text = _suppression_reason_text(suppression_reason)
+        html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>Subscription Blocked</title>
+            {HTML_STYLE}
+        </head>
+        <body>
+            <div class="card" style="text-align: center;">
+                <h2 style="color: #ef4444;">Unable to Subscribe</h2>
+                <p style="font-size: 14px; color: #94a3b8; line-height: 1.5;">
+                    This email address cannot be subscribed because it is suppressed due to {reason_text}.
+                </p>
+            </div>
+        </body>
+        </html>
+        """
+        return HTMLResponse(content=html, status_code=400)
+
     subscriber.status = "active"
     subscriber.double_opt_in_token = None
     remove_suppression(db, subscriber.tenant_id, subscriber.email, only_reasons={"unsubscribe"})
     db.commit()
 
     from location_helper import log_subscriber_activity
+    req_ip = proxy_utils.client_ip(request)
+    req_ip_or_none = None if req_ip == "unknown" else req_ip
     log_subscriber_activity(
         db=db,
         tenant_id=subscriber.tenant_id,
         subscriber_id=subscriber.id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=req_ip_or_none,
         user_agent=request.headers.get("user-agent", "")
     )
     
@@ -817,9 +858,8 @@ def get_unsubscribe_confirm(
             )
     elif _is_legacy_unsub_allowed(db, campaign_id):
         masked_email_esc = html_lib.escape(_mask_email(subscriber.email or ""))
-        legacy_sig = auth.sign_url_token(f"unsub:{subscriber_id}:{campaign_id}")
-        post_legacy_url = f"/api/embed/unsubscribe/{subscriber_id}/{campaign_id}?sig={urllib.parse.quote(legacy_sig, safe='')}"
-        html = f"""<!DOCTYPE html><html><head><title>Unsubscribe</title>{HTML_STYLE}</head><body><div class="card" style="max-width:460px;width:100%;box-sizing:border-box;background:rgba(30,41,59,0.7);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:30px;text-align:center;"><h2 style="margin-bottom:10px;font-size:22px;color:#fff;">Confirm Unsubscribe</h2><p style="font-size:14px;color:#94a3b8;line-height:1.5;margin-bottom:22px;">Unsubscribe <strong>{masked_email_esc}</strong> from all mailing lists in this workspace?</p><form action="{post_legacy_url}" method="POST"><input type="hidden" name="action" value="unsubscribe_all"><input type="hidden" name="sig" value="{html_lib.escape(legacy_sig, quote=True)}"><button type="submit" class="btn" style="background:#dc2626;width:100%;">Confirm Unsubscribe</button></form></div></body></html>"""
+        post_legacy_url = f"/api/embed/unsubscribe/{subscriber_id}/{campaign_id}"
+        html = f"""<!DOCTYPE html><html><head><title>Unsubscribe</title>{HTML_STYLE}</head><body><div class="card" style="max-width:460px;width:100%;box-sizing:border-box;background:rgba(30,41,59,0.7);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:30px;text-align:center;"><h2 style="margin-bottom:10px;font-size:22px;color:#fff;">Confirm Unsubscribe</h2><p style="font-size:14px;color:#94a3b8;line-height:1.5;margin-bottom:22px;">Unsubscribe <strong>{masked_email_esc}</strong> from all mailing lists in this workspace?</p><form action="{post_legacy_url}" method="POST"><input type="hidden" name="action" value="unsubscribe_all"><button type="submit" class="btn" style="background:#dc2626;width:100%;">Confirm Unsubscribe</button></form></div></body></html>"""
         return HTMLResponse(content=html)
     else:
         return HTMLResponse(
@@ -969,6 +1009,8 @@ async def post_unsubscribe(
     tenant = db.query(Tenant).filter(Tenant.id == subscriber.tenant_id).first()
     
     from sqlalchemy import func
+    req_ip = proxy_utils.client_ip(request)
+    req_ip_or_none = None if req_ip == "unknown" else req_ip
     
     if action == "unsubscribe_all":
         subs = db.query(Subscriber).filter(
@@ -985,7 +1027,7 @@ async def post_unsubscribe(
                     db=db,
                     tenant_id=s.tenant_id,
                     subscriber_id=s.id,
-                    ip_address=request.client.host if request.client else None,
+                    ip_address=req_ip_or_none,
                     user_agent=request.headers.get("user-agent", "")
                 )
                 
@@ -1036,6 +1078,8 @@ async def post_unsubscribe(
                 pass
         tenant_id = campaign.tenant_id
         tenant_lists = db.query(SubscriberList).filter(SubscriberList.tenant_id == tenant_id).all()
+        suppression_reason = get_suppressed_email_map(db, tenant_id).get(normalize_email(subscriber.email))
+        can_reactivate = not suppression_reason or suppression_reason == "unsubscribe"
         
         for list_obj in tenant_lists:
             # Query existing subscriber record without matching tenant_id directly, as list_id is unique enough
@@ -1047,6 +1091,8 @@ async def post_unsubscribe(
             should_be_subscribed = list_obj.id in selected_list_ids
             
             if should_be_subscribed:
+                if not can_reactivate:
+                    continue
                 if not sub_entry:
                     new_sub = Subscriber(
                         tenant_id=tenant_id,
@@ -1058,6 +1104,7 @@ async def post_unsubscribe(
                         source_tag="Preferences Screen"
                     )
                     db.add(new_sub)
+                    remove_suppression(db, tenant_id, subscriber.email, only_reasons={"unsubscribe"})
                     db.commit()
                 elif sub_entry.status != "active":
                     sub_entry.status = "active"
@@ -1069,7 +1116,7 @@ async def post_unsubscribe(
                         db=db,
                         tenant_id=subscriber.tenant_id,
                         subscriber_id=sub_entry.id,
-                        ip_address=request.client.host if request.client else None,
+                        ip_address=req_ip_or_none,
                         user_agent=request.headers.get("user-agent", "")
                     )
             else:
@@ -1082,7 +1129,7 @@ async def post_unsubscribe(
                         db=db,
                         tenant_id=subscriber.tenant_id,
                         subscriber_id=sub_entry.id,
-                        ip_address=request.client.host if request.client else None,
+                        ip_address=req_ip_or_none,
                         user_agent=request.headers.get("user-agent", "")
                     )
                     

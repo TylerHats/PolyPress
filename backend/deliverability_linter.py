@@ -7,6 +7,7 @@ from typing import Optional
 import requests
 from sqlalchemy.orm import Session
 
+import linear_text
 from database import Campaign, GlobalSettings, Subscriber, SubscriberList, Tenant
 from security_utils import is_safe_outbound_url, safe_http_request
 
@@ -222,8 +223,8 @@ def lint_campaign_content(
         endif_count = len(re.findall(r"\{%\s*endif\s*%\}", raw_html, flags=re.IGNORECASE))
         if if_count != endif_count:
             syntax_errors.append(f"Variant {vid}: Unbalanced conditional tags ({if_count} 'if' vs {endif_count} 'endif').")
-        # Detect unclosed '{{' (strip <style>/<script> first so CSS `}}` does not trigger false positives)
-        syntax_source = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", "", raw_html, flags=re.IGNORECASE | re.DOTALL)
+        # Detect unclosed '{{' (strip <style>/<script> in linear time so CSS `}}` does not trigger false positives)
+        syntax_source = linear_text.strip_style_script_blocks(raw_html)
         stripped_valid_tags = re.sub(r"\{\{[a-zA-Z0-9_-]+\}\}", "", syntax_source)
         if "{{" in stripped_valid_tags or "}}" in stripped_valid_tags:
             syntax_errors.append(f"Variant {vid}: Malformed or unclosed '{{{{...}}}}' merge tag delimiter.")

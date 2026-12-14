@@ -6,16 +6,20 @@ import logging
 import asyncio
 import threading
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Response, Request
+from fastapi import FastAPI, HTTPException, Response, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, HTMLResponse
 from sqlalchemy import event
+from sqlalchemy.orm import Session
+from typing import Optional
 from acme_helper import active_challenges
 
 import database as db_mod
-from database import init_db, SessionLocal, User, Tenant, GlobalSettings, utcnow
+from database import init_db, get_db, SessionLocal, User, Tenant, GlobalSettings, utcnow
+import auth as auth_mod
+import proxy_utils
 from auth import hash_password
 from sending_worker import process_queue, shutdown_sending_worker
 from bounce_worker import bounce_worker_loop
@@ -50,6 +54,7 @@ def seed_bootstrap_data():
             db.add(settings)
             db.commit()
             logger.info("Initialized default Global Settings.")
+        proxy_utils.set_runtime_trusted_proxies(getattr(settings, "trusted_proxy_ips", None))
     except Exception as e:
         logger.error(f"Error seeding bootstrap data: {e}")
     finally:
@@ -284,7 +289,21 @@ async def static_cache_and_schema_guard(request: Request, call_next):
         response.headers["X-Frame-Options"] = "DENY"
     if "Permissions-Policy" not in response.headers:
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    if request.url.scheme == "https" and "Strict-Transport-Security" not in response.headers:
+    ctype = (response.headers.get("content-type") or "").lower()
+    if "text/html" in ctype and "Content-Security-Policy" not in response.headers:
+        frame_ancestors = "*" if path.startswith("/api/embed/subscribe/") else "'self'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com data:; "
+            "img-src 'self' data: https: http:; "
+            "connect-src 'self'; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            f"frame-ancestors {frame_ancestors}"
+        )
+    if proxy_utils.is_https_request(request) and "Strict-Transport-Security" not in response.headers:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
@@ -325,6 +344,28 @@ static_path = os.path.join(BASE_DIR, "backend", "static")
 os.makedirs(static_path, exist_ok=True)
 app.mount("/static", StaticFiles(directory=static_path), name="static")
 
+@app.get("/api/setup/proxy-check")
+def setup_proxy_check(
+    request: Request,
+    trust: Optional[str] = None,
+    spoofProbe: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    if db.query(User).count() > 0:
+        raise HTTPException(status_code=403, detail="Setup has already been completed")
+    return proxy_utils.inspect_proxy_request(request, candidate_trust=trust, spoof_probe=(spoofProbe == "1"))
+
+
+@app.get("/api/admin/proxy-check")
+def admin_proxy_check(
+    request: Request,
+    trust: Optional[str] = None,
+    spoofProbe: Optional[str] = None,
+    _user: User = Depends(auth_mod.require_super_admin),
+):
+    return proxy_utils.inspect_proxy_request(request, candidate_trust=trust, spoof_probe=(spoofProbe == "1"))
+
+
 @app.get("/.well-known/acme-challenge/{token}")
 def serve_acme_challenge(token: str):
     if token in active_challenges:
@@ -347,6 +388,7 @@ def invalidate_index_cache() -> None:
 @event.listens_for(GlobalSettings, "after_insert")
 @event.listens_for(GlobalSettings, "after_update")
 def _on_global_settings_changed(mapper, connection, target):
+    proxy_utils.set_runtime_trusted_proxies(getattr(target, "trusted_proxy_ips", None))
     invalidate_index_cache()
 
 

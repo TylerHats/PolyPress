@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import Response, RedirectResponse
 from sqlalchemy.orm import Session
 import auth
+import proxy_utils
 import database as db_mod
 from database import get_db, Campaign, TrackingLog, Subscriber, utcnow
 from analytics_service import real_tracking_filter
@@ -70,6 +71,8 @@ def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Sessi
             from location_helper import is_bot_or_proxy, log_subscriber_activity
             user_agent = request.headers.get("user-agent", "")
             is_bot = is_bot_or_proxy(user_agent)
+            client_ip_val = proxy_utils.client_ip(request)
+            ip_addr = None if client_ip_val == "unknown" else client_ip_val
 
             # Log open event
             log = TrackingLog(
@@ -77,7 +80,7 @@ def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Sessi
                 campaign_id=campaign_id,
                 subscriber_id=subscriber_id,
                 event_type="open",
-                ip_address=request.client.host if request.client else None,
+                ip_address=ip_addr,
                 user_agent=user_agent,
                 ab_variant=ab_variant,
                 is_bot=is_bot
@@ -100,7 +103,7 @@ def track_open(campaign_id: int, subscriber_id: int, request: Request, db: Sessi
                 db=db,
                 tenant_id=campaign.tenant_id,
                 subscriber_id=subscriber_id,
-                ip_address=request.client.host if request.client else None,
+                ip_address=ip_addr,
                 user_agent=user_agent
             )
             
@@ -174,6 +177,8 @@ def track_click(
             from location_helper import is_bot_or_proxy, log_subscriber_activity
             user_agent = request.headers.get("user-agent", "")
             is_bot = is_bot_or_proxy(user_agent)
+            client_ip_val = proxy_utils.client_ip(request)
+            ip_addr = None if client_ip_val == "unknown" else client_ip_val
 
             # Log click event
             log = TrackingLog(
@@ -182,7 +187,7 @@ def track_click(
                 subscriber_id=subscriber_id,
                 event_type="click",
                 link_url=url,
-                ip_address=request.client.host if request.client else None,
+                ip_address=ip_addr,
                 user_agent=user_agent,
                 ab_variant=ab_variant,
                 is_bot=is_bot
@@ -200,7 +205,7 @@ def track_click(
                 db=db,
                 tenant_id=campaign.tenant_id,
                 subscriber_id=subscriber_id,
-                ip_address=request.client.host if request.client else None,
+                ip_address=ip_addr,
                 user_agent=user_agent
             )
             

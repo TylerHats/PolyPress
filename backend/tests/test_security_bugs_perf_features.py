@@ -32,6 +32,8 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from fastapi.testclient import TestClient
+import proxy_utils
+import auth as auth_mod
 
 import auth
 import automation_worker
@@ -92,6 +94,8 @@ class PolyPressComprehensiveTests(unittest.TestCase):
             gs = db.query(db_mod.GlobalSettings).first()
             if gs:
                 gs.public_url = "https://mail.example.org"
+                gs.trusted_proxy_ips = "127.0.0.1,::1"
+                gs.legacy_unsub_cutoff_campaign_id = 0
                 gs.smtp_host = None
                 gs.smtp_password = None
                 gs.oidc_client_secret = None
@@ -103,6 +107,7 @@ class PolyPressComprehensiveTests(unittest.TestCase):
             db.close()
 
         db_mod.SCHEMA_MISMATCH = False
+        proxy_utils.set_runtime_trusted_proxies(None)
         sending_worker.invalidate_global_settings_cache()
         security_utils.schema_bypass_rate_limiter._events.clear()
         security_utils.login_rate_limiter._events.clear()
@@ -2023,6 +2028,676 @@ class PolyPressComprehensiveTests(unittest.TestCase):
         wrapped = ('<!-- start_conditional preview_visible="true" -->{% if tag contains "x" %}'
                    '[{% if tag contains "y" %}Y{% endif %}]{% endif %}')
         self.assertEqual(render([], wrapped, subscriber_id=0).replace("<!-- start_conditional preview_visible=\"true\" -->", ""), "[]")
+
+    def test_20_legacy_unsub_get_no_hmac_oracle_and_csp(self):
+        ids = self._seed_two_tenants()
+        db = db_mod.SessionLocal()
+        try:
+            gs = db.query(db_mod.GlobalSettings).first()
+            gs.legacy_unsub_cutoff_campaign_id = ids["camp1"]
+            db.commit()
+        finally:
+            db.close()
+
+        client = TestClient(main_mod.app)
+        expected_sig = auth_mod.sign_url_token(f"unsub:{ids['sub1']}:{ids['camp1']}")
+
+        # Legacy unsigned GET confirmation must NOT embed or leak any HMAC signature
+        res_get = client.get(f"/api/embed/unsubscribe/{ids['sub1']}/{ids['camp1']}")
+        self.assertEqual(res_get.status_code, 200)
+        self.assertNotIn("sig=", res_get.text)
+        self.assertNotIn('name="sig"', res_get.text)
+        self.assertNotIn(expected_sig, res_get.text)
+
+        # Unsigned POST for save_preferences must still be rejected 403
+        res_prefs = client.post(
+            f"/api/embed/unsubscribe/{ids['sub1']}/{ids['camp1']}",
+            data={"action": "save_preferences"},
+        )
+        self.assertEqual(res_prefs.status_code, 403)
+
+        # Legacy confirmation POST unsubscribe_all works without oracle token
+        res_unsub = client.post(
+            f"/api/embed/unsubscribe/{ids['sub1']}/{ids['camp1']}",
+            data={"action": "unsubscribe_all"},
+        )
+        self.assertEqual(res_unsub.status_code, 200)
+
+        # Main SPA HTML serves CSP header with AlpineJS/CDN support
+        home = client.get("/")
+        self.assertEqual(home.status_code, 200)
+        csp = home.headers.get("content-security-policy", "")
+        self.assertIn("object-src 'none'", csp)
+        self.assertIn("'unsafe-eval'", csp)
+
+    def test_21_oobe_proxy_check_setup_persist_and_admin_probe(self):
+        client = TestClient(main_mod.app)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("POLYPRESS_TRUSTED_PROXIES", None)
+            os.environ.pop("FORWARDED_ALLOW_IPS", None)
+
+            bad = client.get("/api/setup/proxy-check?trust=2")
+            self.assertEqual(bad.status_code, 200)
+            self.assertFalse(bad.json()["candidateValid"])
+            self.assertEqual(bad.json()["verdict"], "fail")
+
+            ok = client.get(
+                "/api/setup/proxy-check?trust=uniquelocal&spoofProbe=1",
+                headers={"X-Forwarded-For": "198.51.100.77"},
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(ok.json()["candidateValid"])
+            self.assertTrue(ok.json()["spoofProbePassed"])
+
+            setup_res = client.post(
+                "/api/auth/setup",
+                json={
+                    "app_name": "PolyProxy",
+                    "admin_email": "admin@proxy.local",
+                    "admin_password": "StrongAdminPassword123!",
+                    "public_url": "https://mail.example.org",
+                    "trusted_proxy_ips": "uniquelocal",
+                },
+            )
+            self.assertEqual(setup_res.status_code, 200, setup_res.text)
+            self.assertEqual(proxy_utils.trusted_proxies_setting(), "uniquelocal")
+            self.assertTrue(proxy_utils.is_trusted_proxy_ip("172.18.0.5", proxy_utils.trusted_proxies_setting()))
+
+            # Post-setup lock
+            locked = client.get("/api/setup/proxy-check")
+            self.assertEqual(locked.status_code, 403)
+
+            # Admin proxy check works with session cookie from setup
+            adm = client.get("/api/admin/proxy-check?trust=uniquelocal")
+            self.assertEqual(adm.status_code, 200)
+            self.assertEqual(adm.json()["evaluatedTrust"], "uniquelocal")
+
+            # HTTPS cookie fallback applies when Host matches public_url
+            login_tls = client.post(
+                "/api/auth/login",
+                json={"email": "admin@proxy.local", "password": "StrongAdminPassword123!"},
+                headers={"Host": "mail.example.org"},
+            )
+            self.assertEqual(login_tls.status_code, 200)
+            self.assertIn("secure", login_tls.headers.get("set-cookie", "").lower())
+
+    def test_22_manual_suppression_global_smtp_fallback_single_optin_and_linter_redos(self):
+        import deliverability_linter
+
+        ids = self._seed_two_tenants()
+        security_utils.embed_rate_limiter._events.clear()
+        client = TestClient(main_mod.app)
+        hdr1 = self._auth_headers("admin1@alpha.example.org")
+
+        # Create tenant API key for developer v1 endpoints
+        key_res = client.post("/api/developer/keys", headers=hdr1, json={"name": "AuditKey"})
+        self.assertEqual(key_res.status_code, 200, key_res.text)
+        api_key = key_res.json()["key"]
+        api_hdr = {"X-PolyPress-Key": api_key}
+
+        # Seed active list-join automation and enable double opt-in on Tenant 1
+        db = db_mod.SessionLocal()
+        try:
+            t1 = db.query(db_mod.Tenant).filter(db_mod.Tenant.id == ids["t1"]).first()
+            t1.double_opt_in = True
+            flow = db_mod.AutomationFlow(
+                tenant_id=ids["t1"],
+                name="API Join Welcome",
+                is_active=True,
+                flow_data={
+                    "trigger": {"list_id": ids["list1"]},
+                    "nodes": [{"id": "n1", "type": "action_send_email", "config": {"campaign_id": ids["camp1"]}}],
+                },
+            )
+            db.add(flow)
+            suppression_service.add_suppression(db, ids["t1"], "manual-api@example.net", reason="manual", sync_subscribers=False)
+            suppression_service.add_suppression(db, ids["t1"], "alice@example.net", reason="manual", sync_subscribers=True)
+            suppression_service.add_suppression(db, ids["t1"], "unsub-api@example.net", reason="unsubscribe", sync_subscribers=False)
+            suppression_service.add_suppression(db, ids["t1"], "hb-api@example.net", reason="hard_bounce", sync_subscribers=False)
+            suppression_service.add_suppression(db, ids["t1"], "spam-api@example.net", reason="complaint", sync_subscribers=False)
+            suppression_service.add_suppression(db, ids["t1"], "manual-embed@example.net", reason="manual", sync_subscribers=False)
+            db.commit()
+        finally:
+            db.close()
+
+        # 1. Developer v1 subscribers enforces 'manual', 'unsubscribe', 'hard_bounce', 'complaint'
+        with patch("sending_worker.send_transactional_email_by_tenant_id") as mock_doi_mail:
+            r_man_new = client.post(
+                "/api/developer/v1/subscribers",
+                headers=api_hdr,
+                json={"list_id": ids["list1"], "email": "manual-api@example.net", "name": "Blocked"},
+            )
+            self.assertEqual(r_man_new.status_code, 200, r_man_new.text)
+            self.assertEqual(r_man_new.json()["status"], "unsubscribed")
+            self.assertIn("retained suppressed status (manual)", r_man_new.json()["detail"])
+
+            r_man_existing = client.post(
+                "/api/developer/v1/subscribers",
+                headers=api_hdr,
+                json={"list_id": ids["list1"], "email": "  ALICE@example.net  "},
+            )
+            self.assertEqual(r_man_existing.status_code, 200)
+            self.assertEqual(r_man_existing.json()["status"], "unsubscribed")
+            self.assertIn("retained suppressed status (manual)", r_man_existing.json()["detail"])
+
+            r_unsub = client.post(
+                "/api/developer/v1/subscribers",
+                headers=api_hdr,
+                json={"list_id": ids["list1"], "email": "unsub-api@example.net"},
+            )
+            self.assertEqual(r_unsub.status_code, 200)
+            self.assertEqual(r_unsub.json()["status"], "unsubscribed")
+            self.assertIn("retained suppressed status (unsubscribe)", r_unsub.json()["detail"])
+
+            r_hb = client.post(
+                "/api/developer/v1/subscribers",
+                headers=api_hdr,
+                json={"list_id": ids["list1"], "email": "hb-api@example.net"},
+            )
+            self.assertEqual(r_hb.status_code, 200)
+            self.assertEqual(r_hb.json()["status"], "bounced")
+
+            r_spam = client.post(
+                "/api/developer/v1/subscribers",
+                headers=api_hdr,
+                json={"list_id": ids["list1"], "email": "spam-api@example.net"},
+            )
+            self.assertEqual(r_spam.status_code, 200)
+            self.assertEqual(r_spam.json()["status"], "spam")
+
+            mock_doi_mail.assert_not_called()
+
+        db = db_mod.SessionLocal()
+        try:
+            self.assertEqual(db.query(db_mod.AutomationState).count(), 0)
+            man_sub = db.query(db_mod.Subscriber).filter(
+                db_mod.Subscriber.list_id == ids["list1"],
+                db_mod.Subscriber.email == "manual-api@example.net",
+            ).first()
+            self.assertIsNotNone(man_sub)
+            self.assertEqual(man_sub.status, "unsubscribed")
+            self.assertIsNone(man_sub.double_opt_in_token)
+        finally:
+            db.close()
+
+        # 2. Public embed signup enforces 'manual' suppression (submit + stale DOI confirm)
+        with patch("sending_worker.send_transactional_email_by_tenant_id") as mock_embed_doi:
+            r_emb_man = client.post(
+                f"/api/embed/subscribe/{ids['list1']}/submit",
+                data={"email": "Manual-Embed@example.net", "name": "Blocked Embed"},
+            )
+            self.assertEqual(r_emb_man.status_code, 200)
+            self.assertIn("Unable to Subscribe", r_emb_man.text)
+            mock_embed_doi.assert_not_called()
+
+            # Pending DOI user later manually suppressed cannot confirm via stale token
+            r_emb_late = client.post(
+                f"/api/embed/subscribe/{ids['list1']}/submit",
+                data={"email": "late-manual@example.net", "name": "Late"},
+            )
+            self.assertEqual(r_emb_late.status_code, 200)
+            self.assertIn("Check Your Inbox", r_emb_late.text)
+
+        db = db_mod.SessionLocal()
+        try:
+            emb_man_sub = db.query(db_mod.Subscriber).filter(
+                db_mod.Subscriber.tenant_id == ids["t1"],
+                db_mod.Subscriber.email == "Manual-Embed@example.net",
+            ).first()
+            self.assertIsNone(emb_man_sub)
+
+            late_sub = db.query(db_mod.Subscriber).filter(
+                db_mod.Subscriber.list_id == ids["list1"],
+                db_mod.Subscriber.email == "late-manual@example.net",
+            ).first()
+            self.assertIsNotNone(late_sub)
+            late_token = late_sub.double_opt_in_token
+            self.assertTrue(late_token)
+            suppression_service.add_suppression(db, ids["t1"], "late-manual@example.net", reason="manual", sync_subscribers=True)
+            db.commit()
+        finally:
+            db.close()
+
+        r_confirm_blocked = client.get(f"/api/embed/confirm-optin/{late_token}")
+        self.assertEqual(r_confirm_blocked.status_code, 400)
+        self.assertIn("Unable to Subscribe", r_confirm_blocked.text)
+        db = db_mod.SessionLocal()
+        try:
+            late_after = db.query(db_mod.Subscriber).filter(db_mod.Subscriber.email == "late-manual@example.net").first()
+            self.assertNotEqual(late_after.status, "active")
+            self.assertIsNone(late_after.double_opt_in_token)
+            self.assertTrue(suppression_service.is_suppressed(db, ids["t1"], "late-manual@example.net"))
+            late_after_id = late_after.id
+        finally:
+            db.close()
+
+        # Preference center update cannot re-activate a 'manual' suppressed address
+        pref_sig = auth.sign_url_token(f"unsub:{late_after_id}:{ids['camp1']}")
+        r_pref_blocked = client.post(
+            f"/api/embed/unsubscribe/{late_after_id}/{ids['camp1']}?sig={pref_sig}",
+            data={"action": "update_preferences", "lists": [str(ids["list1"])]},
+        )
+        self.assertEqual(r_pref_blocked.status_code, 200)
+        db = db_mod.SessionLocal()
+        try:
+            late_pref_after = db.query(db_mod.Subscriber).filter(db_mod.Subscriber.id == late_after_id).first()
+            self.assertNotEqual(late_pref_after.status, "active")
+        finally:
+            db.close()
+
+        # 3. Double opt-in keeps 'unsubscribe' until confirmed; single opt-in clears 'unsubscribe' cleanly
+        db = db_mod.SessionLocal()
+        try:
+            suppression_service.add_suppression(db, ids["t1"], "rejoin-doi@example.net", reason="unsubscribe", sync_subscribers=False)
+            db.add(db_mod.Subscriber(
+                tenant_id=ids["t1"], list_id=ids["list1"], email="rejoin-doi@example.net", name="DOI Rejoin", status="unsubscribed"
+            ))
+            db.commit()
+        finally:
+            db.close()
+
+        with patch("sending_worker.send_transactional_email_by_tenant_id"):
+            r_doi_sub = client.post(
+                f"/api/embed/subscribe/{ids['list1']}/submit",
+                data={"email": "rejoin-doi@example.net"},
+            )
+            self.assertEqual(r_doi_sub.status_code, 200)
+            self.assertIn("Check Your Inbox", r_doi_sub.text)
+
+        db = db_mod.SessionLocal()
+        try:
+            # Must remain suppressed until double opt-in confirmation link is visited
+            self.assertTrue(suppression_service.is_suppressed(db, ids["t1"], "rejoin-doi@example.net"))
+            doi_sub = db.query(db_mod.Subscriber).filter(
+                db_mod.Subscriber.list_id == ids["list1"],
+                db_mod.Subscriber.email == "rejoin-doi@example.net",
+            ).first()
+            doi_token = doi_sub.double_opt_in_token
+        finally:
+            db.close()
+
+        r_doi_ok = client.get(f"/api/embed/confirm-optin/{doi_token}")
+        self.assertEqual(r_doi_ok.status_code, 200)
+        db = db_mod.SessionLocal()
+        try:
+            self.assertFalse(suppression_service.is_suppressed(db, ids["t1"], "rejoin-doi@example.net"))
+            # Switch Tenant 1 to single opt-in and seed case-variant unsubscribed contact + cross-list unsubscribed contact
+            t1 = db.query(db_mod.Tenant).filter(db_mod.Tenant.id == ids["t1"]).first()
+            t1.double_opt_in = False
+            suppression_service.add_suppression(db, ids["t1"], "rejoin-single@example.net", reason="unsubscribe", sync_subscribers=False)
+            db.add(db_mod.Subscriber(
+                tenant_id=ids["t1"], list_id=ids["list1"], email="Rejoin-Single@example.net", name="Single", status="unsubscribed"
+            ))
+            suppression_service.add_suppression(db, ids["t1"], "rejoin-otherlist@example.net", reason="unsubscribe", sync_subscribers=False)
+            db.add(db_mod.Subscriber(
+                tenant_id=ids["t1"], list_id=ids["list1"], email="rejoin-otherlist@example.net", name="Other", status="unsubscribed"
+            ))
+            db.commit()
+        finally:
+            db.close()
+
+        r_single_existing = client.post(
+            f"/api/embed/subscribe/{ids['list1']}/submit",
+            data={"email": "rejoin-single@example.net"},
+        )
+        self.assertEqual(r_single_existing.status_code, 200)
+        self.assertIn("successfully subscribed", r_single_existing.text)
+
+        r_single_new_list = client.post(
+            f"/api/embed/subscribe/{ids['list1b']}/submit",
+            data={"email": "rejoin-otherlist@example.net"},
+        )
+        self.assertEqual(r_single_new_list.status_code, 200)
+        self.assertIn("successfully subscribed", r_single_new_list.text)
+
+        db = db_mod.SessionLocal()
+        try:
+            matches = db.query(db_mod.Subscriber).filter(
+                db_mod.Subscriber.list_id == ids["list1"],
+                db_mod.func.lower(db_mod.Subscriber.email) == "rejoin-single@example.net",
+            ).all()
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0].status, "active")
+            self.assertFalse(suppression_service.is_suppressed(db, ids["t1"], "rejoin-single@example.net"))
+
+            other_b = db.query(db_mod.Subscriber).filter(
+                db_mod.Subscriber.list_id == ids["list1b"],
+                db_mod.Subscriber.email == "rejoin-otherlist@example.net",
+            ).first()
+            self.assertIsNotNone(other_b)
+            self.assertEqual(other_b.status, "active")
+            self.assertFalse(suppression_service.is_suppressed(db, ids["t1"], "rejoin-otherlist@example.net"))
+        finally:
+            db.close()
+
+        # 4. POST /api/developer/v1/send supports Global SMTP Relay Fallback when tenant.smtp_host is unset
+        db = db_mod.SessionLocal()
+        try:
+            t1 = db.query(db_mod.Tenant).filter(db_mod.Tenant.id == ids["t1"]).first()
+            t1.smtp_host = None
+            t1.direct_send = False
+            gs = db.query(db_mod.GlobalSettings).first()
+            gs.smtp_host = None
+            db.commit()
+            sending_worker.invalidate_global_settings_cache()
+        finally:
+            db.close()
+
+        r_send_no_smtp = client.post(
+            "/api/developer/v1/send",
+            headers=api_hdr,
+            json={"to_email": "direct-rec@example.net", "subject": "Hi", "body_html": "<p>Hello</p>"},
+        )
+        self.assertEqual(r_send_no_smtp.status_code, 502)
+
+        db = db_mod.SessionLocal()
+        try:
+            gs = db.query(db_mod.GlobalSettings).first()
+            gs.smtp_host = "93.184.216.34"
+            gs.smtp_port = 587
+            gs.smtp_username = "global-relay-user"
+            gs.smtp_password = "global-relay-pass"
+            gs.smtp_use_tls = True
+            gs.smtp_use_ssl = False
+            db.commit()
+        finally:
+            db.close()
+
+        sending_worker.thread_local.smtp_conns = {}
+        mock_global_smtp = MagicMock()
+        with patch("sending_worker.is_safe_mail_host", return_value=(True, "ok")), \
+             patch("sending_worker.smtplib.SMTP", return_value=mock_global_smtp) as m_smtp_cls:
+            r_send_global = client.post(
+                "/api/developer/v1/send",
+                headers=api_hdr,
+                json={"to_email": "direct-rec@example.net", "subject": "Global Fallback", "body_html": "<p>Hi</p>"},
+            )
+            self.assertEqual(r_send_global.status_code, 200, r_send_global.text)
+            self.assertEqual(r_send_global.json()["status"], "success")
+            m_smtp_cls.assert_called_once_with("93.184.216.34", 587, timeout=15.0)
+            mock_global_smtp.login.assert_called_once_with("global-relay-user", "global-relay-pass")
+            mock_global_smtp.sendmail.assert_called_once()
+        sending_worker.thread_local.smtp_conns = {}
+
+        # Direct Send + smtp_fallback=True also routes through Global SMTP Relay when direct MTA fails
+        db = db_mod.SessionLocal()
+        try:
+            t1 = db.query(db_mod.Tenant).filter(db_mod.Tenant.id == ids["t1"]).first()
+            t1.direct_send = True
+            db.commit()
+        finally:
+            db.close()
+
+        with patch("sending_worker.send_direct_mta", return_value=(False, False, 550, "Port 25 blocked", False)):
+            r_direct_no_fb = client.post(
+                "/api/developer/v1/send",
+                headers=api_hdr,
+                json={"to_email": "direct-rec@example.net", "subject": "No FB", "body_html": "<p>Hi</p>", "smtp_fallback": False},
+            )
+            self.assertEqual(r_direct_no_fb.status_code, 502)
+
+            sending_worker.thread_local.smtp_conns = {}
+            mock_fb_smtp = MagicMock()
+            with patch("sending_worker.is_safe_mail_host", return_value=(True, "ok")), \
+                 patch("sending_worker.smtplib.SMTP", return_value=mock_fb_smtp) as m_fb_cls:
+                r_direct_with_fb = client.post(
+                    "/api/developer/v1/send",
+                    headers=api_hdr,
+                    json={"to_email": "direct-rec@example.net", "subject": "With FB", "body_html": "<p>Hi</p>", "smtp_fallback": True},
+                )
+                self.assertEqual(r_direct_with_fb.status_code, 200, r_direct_with_fb.text)
+                m_fb_cls.assert_called_once_with("93.184.216.34", 587, timeout=15.0)
+                mock_fb_smtp.sendmail.assert_called_once()
+            sending_worker.thread_local.smtp_conns = {}
+
+        # 5. deliverability_linter handles unclosed <style>/<script> openers in linear time (no ReDoS)
+        db = db_mod.SessionLocal()
+        try:
+            c1 = db.query(db_mod.Campaign).filter(db_mod.Campaign.id == ids["camp1"]).first()
+            t1 = db.query(db_mod.Tenant).filter(db_mod.Tenant.id == ids["t1"]).first()
+            gs = db.query(db_mod.GlobalSettings).first()
+            for opener in ("<style>", "<script>"):
+                payload_html = (opener * 40000) + '<p>Hello {{name}}</p><a href="{{unsubscribe_url}}">Unsub</a>'
+                t0 = time.monotonic()
+                res_lint = deliverability_linter.lint_campaign_content(
+                    c1, t1, gs, db,
+                    override_payload={"subject": "Perf Test", "body_html": payload_html},
+                    check_links=False,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.5, f"Linter took {elapsed:.2f}s on unclosed {opener} payload")
+                by_id = {c["id"]: c for c in res_lint["checks"]}
+                self.assertEqual(by_id["template_syntax"]["severity"], "pass")
+
+            res_bad_delim = deliverability_linter.lint_campaign_content(
+                c1, t1, gs, db,
+                override_payload={
+                    "subject": "Syntax Test",
+                    "body_html": '<style>.x{{color:#000;}}</style><p>Bad {{unclosed</p><a href="{{unsubscribe_url}}">Unsub</a>',
+                },
+                check_links=False,
+            )
+            by_id_bad = {c["id"]: c for c in res_bad_delim["checks"]}
+            self.assertEqual(by_id_bad["template_syntax"]["severity"], "error")
+        finally:
+            db.close()
+
+        # 6. DOCKER_README.md OIDC email_verified recommendation is not inverted
+        with open(os.path.join(ROOT_DIR, "DOCKER_README.md"), "r", encoding="utf-8") as f:
+            docker_readme = f.read()
+        self.assertNotIn("that always sets `email_verified`", docker_readme)
+        self.assertIn("omits the `email_verified` claim", docker_readme)
+
+    def test_23_embed_csp_frame_ancestors_proxy_ip_and_mass_retry_failed_logs(self):
+        ids = self._seed_two_tenants()
+        client = TestClient(main_mod.app)
+        hdr1 = self._auth_headers("admin1@alpha.example.org")
+
+        # 1. Embed subscribe iframe allows cross-origin framing via CSP frame-ancestors *; SPA restricts to 'self'
+        r_home = client.get("/")
+        self.assertEqual(r_home.status_code, 200)
+        self.assertIn("frame-ancestors 'self'", r_home.headers.get("content-security-policy", ""))
+        self.assertEqual(r_home.headers.get("x-frame-options"), "DENY")
+
+        r_embed = client.get(f"/api/embed/subscribe/{ids['list1']}")
+        self.assertEqual(r_embed.status_code, 200)
+        self.assertIn("frame-ancestors *", r_embed.headers.get("content-security-policy", ""))
+        self.assertIsNone(r_embed.headers.get("x-frame-options"))
+
+        # 2. proxy_utils.client_ip used consistently on tracking endpoint (trusted vs untrusted peer)
+        proxy_utils.set_runtime_trusted_proxies("127.0.0.1,::1")
+        r_trk_trusted = client.get(
+            f"/api/track/open/{ids['camp1']}/{ids['sub1']}.gif",
+            headers={"X-Forwarded-For": "203.0.113.55", "User-Agent": "Mozilla/5.0 Chrome/120.0"},
+        )
+        self.assertEqual(r_trk_trusted.status_code, 200)
+
+        proxy_utils.set_runtime_trusted_proxies("10.0.0.1")
+        r_trk_untrusted = client.get(
+            f"/api/track/open/{ids['camp1']}/{ids['sub1']}.gif",
+            headers={"X-Forwarded-For": "203.0.113.99", "User-Agent": "Mozilla/5.0 Chrome/120.0"},
+        )
+        self.assertEqual(r_trk_untrusted.status_code, 200)
+        proxy_utils.set_runtime_trusted_proxies("127.0.0.1,::1")
+
+        db = db_mod.SessionLocal()
+        try:
+            logs = db.query(db_mod.TrackingLog).order_by(db_mod.TrackingLog.id.asc()).all()
+            self.assertEqual(len(logs), 2)
+            self.assertEqual(logs[0].ip_address, "203.0.113.55")
+            self.assertEqual(logs[1].ip_address, "testclient")
+        finally:
+            db.close()
+
+        # 3. Mass retry of failed SMTP/MTA queue items in Sending Settings
+        db = db_mod.SessionLocal()
+        try:
+            t1_user = db_mod.User(
+                email="user1@alpha.example.org",
+                name="Tenant User",
+                role="tenant_user",
+                tenant_id=ids["t1"],
+                allowed_tenants=[ids["t1"]],
+                password_hash=auth.hash_password("UserPass123!"),
+                is_active=True,
+                auth_type="local",
+            )
+            sub_sup = db_mod.Subscriber(
+                tenant_id=ids["t1"], list_id=ids["list1"], email="bounced@example.net", name="Bounced", status="bounced"
+            )
+            sub_cancel = db_mod.Subscriber(
+                tenant_id=ids["t1"], list_id=ids["list1"], email="canc@example.net", name="Canc", status="active"
+            )
+            db.add_all([t1_user, sub_sup, sub_cancel])
+            suppression_service.add_suppression(db, ids["t1"], "bounced@example.net", reason="hard_bounce", sync_subscribers=False)
+
+            orig_sent_at = datetime.utcnow() - timedelta(days=5)
+            camp1 = db.query(db_mod.Campaign).filter(db_mod.Campaign.id == ids["camp1"]).first()
+            camp1.status = "completed"
+            camp1.failed_count = 2
+            camp1.sent_count = 0
+            camp1.sent_at = orig_sent_at
+
+            camp_cancelled = db_mod.Campaign(
+                tenant_id=ids["t1"],
+                list_id=ids["list1"],
+                list_ids=[ids["list1"]],
+                name="Cancelled Camp",
+                subject="Cancelled",
+                body_html="<p>Cancelled</p>",
+                status="cancelled",
+            )
+            db.add(camp_cancelled)
+            db.commit()
+            db.refresh(sub_sup)
+            db.refresh(sub_cancel)
+            db.refresh(camp_cancelled)
+
+            old_dt = datetime.utcnow() - timedelta(days=5)
+            q_retryable = db_mod.QueueItem(
+                tenant_id=ids["t1"],
+                campaign_id=ids["camp1"],
+                subscriber_id=ids["sub1"],
+                email="alice@example.net",
+                subject="Alpha Subject",
+                status="failed",
+                retries=3,
+                error_code=554,
+                error_message="Temporary relay error",
+                last_mx_response="554 Try later",
+                created_at=old_dt,
+                updated_at=old_dt,
+            )
+            q_suppressed = db_mod.QueueItem(
+                tenant_id=ids["t1"],
+                campaign_id=ids["camp1"],
+                subscriber_id=sub_sup.id,
+                email="bounced@example.net",
+                subject="Alpha Subject",
+                status="failed",
+                retries=1,
+                error_code=550,
+                error_message="550 User unknown",
+                last_mx_response="550 User unknown",
+            )
+            q_cancelled = db_mod.QueueItem(
+                tenant_id=ids["t1"],
+                campaign_id=camp_cancelled.id,
+                subscriber_id=sub_cancel.id,
+                email="canc@example.net",
+                subject="Cancelled",
+                status="failed",
+                retries=1,
+                error_code=421,
+                error_message="Service unavailable",
+            )
+            q_other_tenant = db_mod.QueueItem(
+                tenant_id=ids["t2"],
+                campaign_id=ids["camp2"],
+                subscriber_id=ids["sub2"],
+                email="victim@secret-corp.test",
+                subject="Beta Subject",
+                status="failed",
+                retries=1,
+                error_code=554,
+                error_message="Beta failure",
+            )
+            db.add_all([q_retryable, q_suppressed, q_cancelled, q_other_tenant])
+            db.commit()
+            q_retryable_id = q_retryable.id
+            q_suppressed_id = q_suppressed.id
+            q_cancelled_id = q_cancelled.id
+            q_other_id = q_other_tenant.id
+        finally:
+            db.close()
+
+        # tenant_user role cannot mass-retry failed logs
+        hdr_user = self._auth_headers("user1@alpha.example.org")
+        r_forbidden = client.post("/api/tenants/my/retry-failed-logs", headers=hdr_user)
+        self.assertEqual(r_forbidden.status_code, 403)
+
+        # tenant_admin mass-retries eligible failed items
+        r_retry = client.post("/api/tenants/my/retry-failed-logs", headers=hdr1)
+        self.assertEqual(r_retry.status_code, 200, r_retry.text)
+        body = r_retry.json()
+        self.assertEqual(body["retried"], 1)
+        self.assertEqual(body["skipped"], 2)
+
+        db = db_mod.SessionLocal()
+        try:
+            q_ret = db.query(db_mod.QueueItem).filter(db_mod.QueueItem.id == q_retryable_id).first()
+            q_sup = db.query(db_mod.QueueItem).filter(db_mod.QueueItem.id == q_suppressed_id).first()
+            q_can = db.query(db_mod.QueueItem).filter(db_mod.QueueItem.id == q_cancelled_id).first()
+            q_oth = db.query(db_mod.QueueItem).filter(db_mod.QueueItem.id == q_other_id).first()
+            camp1 = db.query(db_mod.Campaign).filter(db_mod.Campaign.id == ids["camp1"]).first()
+
+            self.assertEqual(q_ret.status, "pending")
+            self.assertEqual(q_ret.retries, 0)
+            self.assertIsNone(q_ret.error_code)
+            self.assertIsNone(q_ret.error_message)
+            self.assertIsNone(q_ret.last_mx_response)
+            self.assertGreater(q_ret.created_at, datetime.utcnow() - timedelta(minutes=1))
+
+            self.assertEqual(q_sup.status, "failed")
+            self.assertEqual(q_can.status, "failed")
+            self.assertEqual(q_oth.status, "failed")
+
+            self.assertEqual(camp1.status, "sending")
+            self.assertEqual(camp1.failed_count, 1)
+            self.assertEqual(camp1.sent_at, orig_sent_at)
+        finally:
+            db.close()
+
+        # Worker immediately delivers the retried item and reconciles campaign back to 'completed'
+        with patch("sending_worker.send_external_smtp", return_value=(True, True, 250, "Sent successfully", False)):
+            sending_worker.deliver_item_task(q_retryable_id)
+
+        db = db_mod.SessionLocal()
+        try:
+            q_ret = db.query(db_mod.QueueItem).filter(db_mod.QueueItem.id == q_retryable_id).first()
+            camp1 = db.query(db_mod.Campaign).filter(db_mod.Campaign.id == ids["camp1"]).first()
+            self.assertEqual(q_ret.status, "sent")
+            self.assertEqual(camp1.status, "completed")
+            self.assertEqual(camp1.sent_count, 1)
+            self.assertEqual(camp1.failed_count, 1)
+        finally:
+            db.close()
+
+        # Calling retry again when only suppressed/cancelled failures remain returns retried=0
+        r_retry_none = client.post("/api/tenants/my/retry-failed-logs", headers=hdr1)
+        self.assertEqual(r_retry_none.status_code, 200)
+        self.assertEqual(r_retry_none.json()["retried"], 0)
+        self.assertEqual(r_retry_none.json()["skipped"], 2)
+
+        # Verify Sending Settings UI & JS wire retryFailedLogs()
+        with open(os.path.join(BACKEND_DIR, "static", "templates", "settings.html"), "r", encoding="utf-8") as f:
+            settings_html = f.read()
+        self.assertIn("retryFailedLogs()", settings_html)
+        self.assertIn("clearFailedLogs()", settings_html)
+        with open(os.path.join(BACKEND_DIR, "static", "app.js"), "r", encoding="utf-8") as f:
+            app_js = f.read()
+        self.assertIn("/api/tenants/my/retry-failed-logs", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

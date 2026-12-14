@@ -6,6 +6,7 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from database import get_db, User, GlobalSettings
 import auth
+import proxy_utils
 from security_utils import schema_bypass_rate_limiter, check_and_record_totp_step
 from update_worker import (
     is_running_in_docker,
@@ -128,7 +129,7 @@ def bypass_schema_check(payload: dict, request: Request, background_tasks: Backg
     if not email or not password:
         raise HTTPException(status_code=400, detail="Email and password are required")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     email_norm = email.lower()
     if (
         not schema_bypass_rate_limiter.check_and_record(f"bypass:{client_ip}:{email_norm}", 5, 300)

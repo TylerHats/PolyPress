@@ -16,6 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 from database import get_db, User, GlobalSettings, Tenant, DATABASE_URL, BASE_DIR, utcnow
+import proxy_utils
 
 _logger = logging.getLogger("polypress.auth")
 
@@ -72,9 +73,22 @@ SESSION_COOKIE_NAME = "polypress_session"
 security = HTTPBearer(auto_error=False)
 
 
-def set_auth_cookie(response: Response, token: str, request: Request) -> None:
+def set_auth_cookie(response: Response, token: str, request: Request, public_url: str = "") -> None:
     """Attach the session JWT as an HttpOnly SameSite=Lax cookie invisible to JavaScript."""
-    is_https = request.url.scheme == "https"
+    pub = public_url
+    if not pub:
+        db = None
+        try:
+            from database import SessionLocal
+            db = SessionLocal()
+            gs = db.query(GlobalSettings).first()
+            pub = (gs.public_url or "") if gs else ""
+        except Exception:
+            pub = ""
+        finally:
+            if db is not None:
+                db.close()
+    is_https = proxy_utils.is_https_request(request, public_url=pub)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,

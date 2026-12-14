@@ -11,6 +11,7 @@ import requests
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, BackgroundTasks, Header, Request
 from fastapi.responses import FileResponse
+import proxy_utils
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from database import (
@@ -206,7 +207,7 @@ def export_backup(
     x_polypress_backup_token: str = Header(None), 
     db: Session = Depends(get_db)
 ):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     if not backup_export_rate_limiter.check_and_record(f"backup_export:{client_ip}", 10, 300):
         raise HTTPException(status_code=429, detail="Too many backup export requests. Please try again later.")
 

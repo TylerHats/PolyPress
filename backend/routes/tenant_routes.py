@@ -13,10 +13,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import serialization
 import dns.resolver
 import database as db_mod
-from database import get_db, Tenant, User, GlobalSettings, QueueItem, Subscriber, SuppressionEntry, utcnow
+from database import get_db, Tenant, User, GlobalSettings, QueueItem, Subscriber, SuppressionEntry, Campaign, utcnow
 import auth
+import proxy_utils
 from security_utils import is_safe_mail_host, is_safe_outbound_url
-from suppression_service import add_suppression, normalize_email
+from suppression_service import add_suppression, get_suppressed_email_set, normalize_email
 
 router = APIRouter(prefix="/api/tenants", tags=["tenants"])
 
@@ -138,6 +139,8 @@ def _serialize_global_settings_safe(s: GlobalSettings) -> dict:
         "app_name": s.app_name,
         "app_logo": s.app_logo,
         "public_url": s.public_url,
+        "trusted_proxy_ips": getattr(s, "trusted_proxy_ips", None) or "127.0.0.1,::1",
+        "trusted_proxy_env_locked": proxy_utils.is_trust_env_locked(),
         "mail_server_identity": s.mail_server_identity,
         "sending_ip_override": s.sending_ip_override,
         "oidc_enabled": s.oidc_enabled,
@@ -312,6 +315,11 @@ def update_global_settings(payload: dict = Body(...), db: Session = Depends(get_
     settings.app_name = payload.get("app_name", settings.app_name)
     settings.app_logo = payload.get("app_logo", settings.app_logo)
     settings.public_url = payload.get("public_url", settings.public_url)
+    if "trusted_proxy_ips" in payload:
+        try:
+            settings.trusted_proxy_ips = proxy_utils.validate_trusted_proxies(payload.get("trusted_proxy_ips"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     settings.mail_server_identity = payload.get("mail_server_identity", settings.mail_server_identity)
     if "sending_ip_override" in payload:
         settings.sending_ip_override = payload["sending_ip_override"].strip() if payload["sending_ip_override"] else None
@@ -385,6 +393,7 @@ def update_global_settings(payload: dict = Body(...), db: Session = Depends(get_
     
     db.commit()
     db.refresh(settings)
+    proxy_utils.set_runtime_trusted_proxies(getattr(settings, "trusted_proxy_ips", None))
     try:
         from sending_worker import invalidate_global_settings_cache
         invalidate_global_settings_cache()
@@ -1638,6 +1647,96 @@ def clear_failed_logs(
     ).delete()
     db.commit()
     return {"detail": "Failed email diagnostics log cleared successfully"}
+
+
+@router.post("/my/retry-failed-logs")
+def retry_failed_logs(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth.require_tenant_admin),
+):
+    if not current_user.tenant_id:
+        raise HTTPException(status_code=400, detail="User not associated with a tenant")
+
+    tenant_id = current_user.tenant_id
+    failed_items = (
+        db.query(QueueItem)
+        .filter(
+            QueueItem.tenant_id == tenant_id,
+            QueueItem.status == "failed",
+        )
+        .all()
+    )
+    if not failed_items:
+        return {"detail": "No failed emails to retry.", "retried": 0, "skipped": 0}
+
+    suppressed_emails = get_suppressed_email_set(db, tenant_id)
+    campaign_ids = {item.campaign_id for item in failed_items if item.campaign_id}
+    sub_ids = {item.subscriber_id for item in failed_items if item.subscriber_id}
+
+    campaigns_by_id = (
+        {
+            c.id: c
+            for c in db.query(Campaign)
+            .filter(Campaign.tenant_id == tenant_id, Campaign.id.in_(campaign_ids))
+            .all()
+        }
+        if campaign_ids
+        else {}
+    )
+    subs_by_id = (
+        {
+            s.id: s
+            for s in db.query(Subscriber)
+            .filter(Subscriber.tenant_id == tenant_id, Subscriber.id.in_(sub_ids))
+            .all()
+        }
+        if sub_ids
+        else {}
+    )
+
+    now = utcnow()
+    retried = 0
+    skipped = 0
+    retried_per_campaign: dict[int, int] = {}
+
+    for item in failed_items:
+        camp = campaigns_by_id.get(item.campaign_id)
+        sub = subs_by_id.get(item.subscriber_id)
+        if (
+            camp is None
+            or camp.status in ("cancelled", "draft")
+            or sub is None
+            or sub.status not in ("active", "deferred")
+            or normalize_email(item.email) in suppressed_emails
+        ):
+            skipped += 1
+            continue
+
+        item.status = "pending"
+        item.next_attempt = now
+        item.created_at = now
+        item.updated_at = now
+        item.retries = 0
+        item.error_message = None
+        item.last_mx_response = None
+        item.error_code = None
+        retried += 1
+        retried_per_campaign[camp.id] = retried_per_campaign.get(camp.id, 0) + 1
+
+    for cid, cnt in retried_per_campaign.items():
+        camp = campaigns_by_id[cid]
+        camp.failed_count = max(0, int(camp.failed_count or 0) - cnt)
+        if camp.status in ("completed", "sent"):
+            camp.status = "sending"
+
+    db.commit()
+    if retried == 0:
+        detail = f"No retryable failed emails found ({skipped} skipped: suppressed, inactive, or cancelled)."
+    elif skipped > 0:
+        detail = f"Requeued {retried} failed email(s) for retry ({skipped} skipped: suppressed, inactive, or cancelled)."
+    else:
+        detail = f"Requeued {retried} failed email(s) for immediate retry."
+    return {"detail": detail, "retried": retried, "skipped": skipped}
 
 @router.post("/my/flush-queue")
 def flush_tenant_queue(

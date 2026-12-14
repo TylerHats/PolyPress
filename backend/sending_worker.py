@@ -371,15 +371,16 @@ def _build_mime_message_and_envelope(item: QueueItem, tenant: Tenant, body_html_
 def send_external_smtp(item: QueueItem, tenant: Tenant, body_html_override: str = None) -> tuple[bool, bool, int, str, bool]:
     try:
         port = tenant.smtp_port or 587
-        host = tenant.smtp_host
+        host = (tenant.smtp_host or "").strip() or None
         username = tenant.smtp_username
         password = tenant.smtp_password
         use_ssl = tenant.smtp_use_ssl
         use_tls = tenant.smtp_use_tls
 
         global_settings = get_cached_global_settings()
-        if not host and global_settings.get("smtp_host"):
-            host = global_settings["smtp_host"]
+        global_host = (global_settings.get("smtp_host") or "").strip() or None
+        if not host and global_host:
+            host = global_host
             port = global_settings.get("smtp_port") or 587
             username = global_settings.get("smtp_username")
             password = global_settings.get("smtp_password")

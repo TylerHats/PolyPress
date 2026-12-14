@@ -261,7 +261,7 @@ def developer_add_subscriber(payload: dict, request: Request, background_tasks: 
     tenant = get_tenant_by_api_key(db, x_polypress_key)
     
     list_id = payload.get("list_id")
-    email = payload.get("email")
+    email = str(payload.get("email") or "").strip()
     name = payload.get("name")
     custom_data = payload.get("custom_data", {})
     source_tag = payload.get("source_tag", "Developer API")
@@ -293,7 +293,7 @@ def developer_add_subscriber(payload: dict, request: Request, background_tasks: 
         status_state = "bounced"
         is_double_optin = False
         token = None
-    elif suppression_reason == "unsubscribe":
+    elif suppression_reason:
         status_state = "unsubscribed"
         is_double_optin = False
         token = None
@@ -375,7 +375,7 @@ def developer_add_subscriber(payload: dict, request: Request, background_tasks: 
         "status": sub.status,
         "detail": (
             f"Subscriber retained suppressed status ({suppression_reason}) via tenant global suppression list."
-            if suppression_reason in ("complaint", "hard_bounce")
+            if suppression_reason
             else "Subscriber added successfully via Developer API. Verification sent if required."
         ),
     }
@@ -389,7 +389,7 @@ def developer_direct_send(
 ):
     tenant = get_tenant_by_api_key(db, x_polypress_key)
     
-    to_email = payload.get("to_email")
+    to_email = str(payload.get("to_email") or "").strip()
     subject = payload.get("subject")
     body_html = payload.get("body_html")
     smtp_fallback = payload.get("smtp_fallback", False)
@@ -467,36 +467,33 @@ def developer_direct_send(
     )
     
     # We send using the sending worker helper functions
-    from sending_worker import send_direct_mta, send_external_smtp
-    
+    from sending_worker import send_direct_mta, send_external_smtp, invalidate_global_settings_cache
+
+    class MockItem:
+        def __init__(self, to, subj, html, c_id, s_id, t_id):
+            self.id = 0
+            self.tenant_id = t_id
+            self.campaign_id = c_id
+            self.subscriber_id = s_id
+            self.email = to
+            self.subject = subj
+            self.body_html = html
+
+    item = MockItem(to_email, subject, final_html, campaign.id, subscriber.id, tenant.id)
     success = False
     error_msg = "Unknown error"
-    
+
     if tenant.direct_send:
-        class MockItem:
-            def __init__(self, to, subj, html, c_id, s_id):
-                self.id = 0
-                self.campaign_id = c_id
-                self.subscriber_id = s_id
-                self.email = to
-                self.subject = subj
-                self.body_html = html
-        item = MockItem(to_email, subject, final_html, campaign.id, subscriber.id)
         success, is_transient, code, msg, _is_bounce = send_direct_mta(item, tenant)
         if not success:
             error_msg = f"Direct send failed: {msg}"
-            
+
+    has_tenant_smtp = bool((tenant.smtp_host or "").strip())
+    has_global_smtp = bool(settings and (settings.smtp_host or "").strip())
     if not success and (not tenant.direct_send or smtp_fallback):
-        if tenant.smtp_host:
-            class MockItem:
-                def __init__(self, to, subj, html, c_id, s_id):
-                    self.id = 0
-                    self.campaign_id = c_id
-                    self.subscriber_id = s_id
-                    self.email = to
-                    self.subject = subj
-                    self.body_html = html
-            item = MockItem(to_email, subject, final_html, campaign.id, subscriber.id)
+        if has_tenant_smtp or has_global_smtp:
+            if not has_tenant_smtp and has_global_smtp:
+                invalidate_global_settings_cache()
             success, is_transient, code, msg, _is_bounce = send_external_smtp(item, tenant)
             if not success:
                 error_msg = f"SMTP fallback failed: {msg}"

@@ -440,6 +440,7 @@
                     app_name: 'PolyPress',
                     tenant_name: '',
                     public_url: '',
+                    trusted_proxy_ips: '127.0.0.1,::1',
                     admin_name: 'System Administrator',
                     admin_email: '',
                     admin_password: '',
@@ -515,7 +516,8 @@
                 mobileSidebarOpen: false,
                 user: { id: null, email: '', name: '', role: '', tenant_id: null, totp_enabled: false },
                 tenant: { id: null, name: '', direct_send: false, mta_from_prefix: 'noreply', speed_emails_per_hour: 500, queue_send_order: 'default', bounce_provider: 'imap', bounce_webhook_token: '', verp_enabled: true, subscription_confirmed_html: '', unsubscribed_html: '' },
-                globalSettings: { app_name: '', app_logo: null, public_url: '', oidc_enabled: false, local_login_enabled: true, oidc_require_email_verified: false, auto_update: false, update_channel: 'stable', backup_token: '', external_backup_url: '', external_backup_auth_header: '', sending_ip_override: '', oidc_role_claim: 'role', oidc_tenant_claim: 'tenant', oidc_super_admin_value: 'super_admin', oidc_tenant_admin_value: 'tenant_admin', oidc_tenant_user_value: 'tenant_user', backup_interval_hours: 0, backup_retention_count: 10, max_global_sending_threads: 50, max_domain_sending_threads: 20, smtp_connection_reuse: true },
+                globalSettings: { app_name: '', app_logo: null, public_url: '', trusted_proxy_ips: '127.0.0.1,::1', trusted_proxy_env_locked: false, oidc_enabled: false, local_login_enabled: true, oidc_require_email_verified: false, auto_update: false, update_channel: 'stable', backup_token: '', external_backup_url: '', external_backup_auth_header: '', sending_ip_override: '', oidc_role_claim: 'role', oidc_tenant_claim: 'tenant', oidc_super_admin_value: 'super_admin', oidc_tenant_admin_value: 'tenant_admin', oidc_tenant_user_value: 'tenant_user', backup_interval_hours: 0, backup_retention_count: 10, max_global_sending_threads: 50, max_domain_sending_threads: 20, smtp_connection_reuse: true },
+                proxyCheckState: { testing: false, result: null, error: '' },
                 updateStatus: { current_commit: '', current_tag: '', latest_commit: '', latest_tag: '', update_available: false, update_channel: 'stable', auto_update: false, is_systemd: false, is_docker: false },
                 schemaMismatch: { active: false, code_ver: 0, db_ver: 0 },
                 schemaBypassForm: { email: '', password: '', totp_code: '' },
@@ -555,6 +557,7 @@
                 backups: [],
                 systemStats: { db_size: 0, history_db_size: 0, assets_size: 0, assets_count: 0, tenant_stats: [] },
                 deliveryDiagnostics: { active_threads: 0, max_sending_threads: 10, speed_limit_per_hour: 0, pending: 0, sending: 0, sent: 0, failed: 0, deferred: 0, sent_last_hour: 0, sent_last_24h: 0, recent_failures: [] },
+                retryingFailedLogs: false,
                 diagnosticsIntervalId: null,
                 automationsList: [],
                 activeFlowTarget: { name: '', description: '', flow_data: { trigger: { list_id: '' }, nodes: [] } },
@@ -906,6 +909,40 @@
                         this.showToast('PolyPress setup completed! Welcome aboard.');
                     } catch(e) {
                         this.showToast(e.message, 'error');
+                    }
+                },
+
+                async runProxyCheck(mode, applyDetected = false) {
+                    this.proxyCheckState.testing = true;
+                    this.proxyCheckState.error = '';
+                    try {
+                        const endpoint = mode === 'setup' ? '/api/setup/proxy-check' : '/api/admin/proxy-check';
+                        const rawTrust = mode === 'setup' ? (this.setupForm.trusted_proxy_ips || '') : (this.globalSettings.trusted_proxy_ips || '');
+                        const url = applyDetected
+                            ? endpoint
+                            : `${endpoint}?trust=${encodeURIComponent(rawTrust.trim())}&spoofProbe=1`;
+                        const headers = mode === 'admin' ? this.getAuthHeaders() : {};
+                        if (!applyDetected) {
+                            headers['X-Forwarded-For'] = '198.51.100.77';
+                        }
+                        const res = await fetch(url, { headers });
+                        const data = await res.json();
+                        if (!res.ok) {
+                            this.proxyCheckState.error = data.detail || 'Proxy check failed';
+                        } else {
+                            this.proxyCheckState.result = data;
+                            if (applyDetected && data.suggestedSubnet) {
+                                if (mode === 'setup') {
+                                    this.setupForm.trusted_proxy_ips = data.suggestedSubnet;
+                                } else {
+                                    this.globalSettings.trusted_proxy_ips = data.suggestedSubnet;
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        this.proxyCheckState.error = 'Failed to contact proxy diagnostics endpoint';
+                    } finally {
+                        this.proxyCheckState.testing = false;
                     }
                 },
                 
@@ -2652,6 +2689,30 @@
                         }
                     } catch(e) {
                         this.showToast('Error clearing failed log', 'error');
+                    }
+                },
+
+                async retryFailedLogs() {
+                    if (!await this.askConfirm("Requeue all retryable failed emails for immediate delivery? Suppressed, hard-bounced, unsubscribed, and cancelled items will be skipped automatically.", "Retry Failed Emails")) return;
+                    this.retryingFailedLogs = true;
+                    try {
+                        const res = await fetch('/api/tenants/my/retry-failed-logs', {
+                            method: 'POST',
+                            headers: this.getAuthHeaders()
+                        });
+                        const data = await res.json();
+                        if (res.ok) {
+                            this.showToast(data.detail || 'Failed emails requeued for retry', data.retried === 0 ? 'warning' : 'success');
+                            await this.fetchDeliveryDiagnostics();
+                            await this.fetchOutboxQueue();
+                            this.refreshIcons();
+                        } else {
+                            this.showToast(data.detail || 'Failed to retry failed emails', 'error');
+                        }
+                    } catch(e) {
+                        this.showToast('Error retrying failed emails', 'error');
+                    } finally {
+                        this.retryingFailedLogs = false;
                     }
                 },
 

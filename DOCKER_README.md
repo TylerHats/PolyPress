@@ -2,7 +2,7 @@
 
 PolyPress is a self-hosted, multi-tenant email newsletter platform and direct MTA featuring high-throughput multi-domain SMTP connection pooling, automated bot/security scanner protection, MultiFernet encryption at rest for stored credentials, HMAC-signed VERP bounce correlation with a tenant-wide global suppression list, durable outbound webhooks with replay-resistant signatures, a pre-flight deliverability linter, a visual block designer, outbox queue management, and a non-root (`UID 1000`) multi-arch container runtime.
 
-This repository hosts the official Docker image (`v1.11.3`) for PolyPress.
+This repository hosts the official Docker image (`v1.12.0`) for PolyPress.
 
 ### Supported Platforms
 
@@ -13,8 +13,8 @@ This repository hosts the official Docker image (`v1.11.3`) for PolyPress.
 
 Images are published to Docker Hub (`tylerhats/polypress`) and GitHub Container Registry (`ghcr.io/tylerhats/polypress`) with the same tags:
 
-*   `v1.11.3`: exact release
-*   `v1.11` and `v1`: track the latest patch / minor release
+*   `v1.12.0`: exact release
+*   `v1.12` and `v1`: track the latest patch / minor release
 *   `latest`: latest stable release
 
 Pre-releases only get their exact version tag.
@@ -99,7 +99,7 @@ To ensure your database and assets are not lost when updating or restarting the 
 *   `DATABASE_URL`: SQLAlchemy URL of the main database (`sqlite:////app/data/polypress.db` in the bundled compose file).
 *   `HISTORY_DATABASE_URL`: SQLAlchemy URL of the separate analytics history database (`historical_metrics`). Defaults to `polypress_history.db` next to the main SQLite database (inside `/app/data`). If you override it, keep it on a mounted volume; backups and restores use the path it resolves to.
 *   `POLYPRESS_MAX_BACKUP_MB`: Maximum size in MB of a backup `.zip` accepted by the restore upload endpoint (default `512`; larger uploads get HTTP 413).
-*   `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED`: **Security-relevant.** `true` makes OIDC login fail unless the provider's userinfo contains `email_verified: true`; `false` disables the check; unset defers to the **Require Verified Email Claim** admin toggle (off by default). PolyPress maps OIDC logins to users **by email address**, so with this off an unverified/self-asserted email at your identity provider can be used to sign in as an existing user or bypass the allowed-domain list. Recommended: `true` unless your provider is a closed, admin-managed directory that always sets `email_verified`.
+*   `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED`: **Security-relevant.** `true` makes OIDC login fail unless the provider's userinfo contains `email_verified: true`; `false` disables the check; unset defers to the **Require Verified Email Claim** admin toggle (off by default). PolyPress maps OIDC logins to users **by email address**, so with this off an unverified/self-asserted email at your identity provider can be used to sign in as an existing user or bypass the allowed-domain list. Recommended: `true` unless your provider is a closed, admin-managed directory that omits the `email_verified` claim (combine with **Allowed Domains** if leaving it off).
 
 ---
 

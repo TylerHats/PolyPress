@@ -314,6 +314,7 @@ class GlobalSettings(Base):
     app_name = Column(String, default="PolyPress")
     app_logo = Column(String, nullable=True) # Base64 or local file path
     public_url = Column(String, nullable=True) # Public facing domain base URL
+    trusted_proxy_ips = Column(String, default="127.0.0.1,::1") # Trusted reverse proxy IPs/CIDRs/presets
     oidc_enabled = Column(Boolean, default=False)
     oidc_issuer = Column(String, nullable=True)
     oidc_client_id = Column(String, nullable=True)

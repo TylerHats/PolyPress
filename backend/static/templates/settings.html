@@ -587,17 +587,28 @@
                         
                         <!-- Recent MTA/SMTP failures -->
                         <div style="border-top: 1px solid var(--border-glass); padding-top: 20px;">
-                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px;">
                                 <h3 style="font-size: 14px; margin: 0; color: var(--color-warning); display: flex; align-items: center; gap: 6px;">
                                     <i data-lucide="alert-circle" style="width: 16px; height: 16px;"></i>
                                     Recent MTA / SMTP Failures Log
                                 </h3>
-                                <button x-show="deliveryDiagnostics.recent_failures && deliveryDiagnostics.recent_failures.length > 0" 
-                                        @click="clearFailedLogs()" 
-                                        class="btn btn-secondary btn-sm" 
-                                        style="font-size: 11px; padding: 3px 8px; display: flex; align-items: center; gap: 5px;">
-                                    <i data-lucide="trash-2" style="width: 12px; height: 12px;"></i> Clear Failure Log
-                                </button>
+                                <div x-show="deliveryDiagnostics.failed > 0 || (deliveryDiagnostics.recent_failures && deliveryDiagnostics.recent_failures.length > 0)"
+                                     style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                    <button type="button"
+                                            @click="retryFailedLogs()"
+                                            :disabled="retryingFailedLogs"
+                                            class="btn btn-primary btn-sm"
+                                            style="font-size: 11px; padding: 3px 10px; display: flex; align-items: center; gap: 5px;">
+                                        <i data-lucide="rotate-cw" style="width: 12px; height: 12px;"></i>
+                                        <span x-text="retryingFailedLogs ? 'Retrying...' : ('Retry All Failed (' + (deliveryDiagnostics.failed || (deliveryDiagnostics.recent_failures ? deliveryDiagnostics.recent_failures.length : 0)) + ')')">Retry All Failed</span>
+                                    </button>
+                                    <button type="button"
+                                            @click="clearFailedLogs()"
+                                            class="btn btn-secondary btn-sm"
+                                            style="font-size: 11px; padding: 3px 8px; display: flex; align-items: center; gap: 5px;">
+                                        <i data-lucide="trash-2" style="width: 12px; height: 12px;"></i> Clear Failure Log
+                                    </button>
+                                </div>
                             </div>
                             <div class="table-container">
                                 <table class="data-table" style="font-size: 12px;">

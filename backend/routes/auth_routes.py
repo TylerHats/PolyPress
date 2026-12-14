@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 import database as db_mod
 from database import get_db, User, GlobalSettings, Tenant, utcnow
 import auth
+import proxy_utils
 import urllib.parse
 from routes.tenant_routes import generate_dkim_keypair
 from security_utils import (
@@ -90,10 +91,16 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
     
     # Update global settings
     settings = db.query(GlobalSettings).first()
+    try:
+        validated_proxies = proxy_utils.validate_trusted_proxies(payload.get("trusted_proxy_ips"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     if not settings:
         settings = GlobalSettings(
             app_name=app_name,
             public_url=payload.get("public_url"),
+            trusted_proxy_ips=validated_proxies,
             oidc_enabled=payload.get("oidc_enabled", False),
             oidc_issuer=payload.get("oidc_issuer"),
             oidc_client_id=payload.get("oidc_client_id"),
@@ -104,6 +111,8 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
     else:
         settings.app_name = app_name
         settings.public_url = payload.get("public_url")
+        if "trusted_proxy_ips" in payload:
+            settings.trusted_proxy_ips = validated_proxies
         if "oidc_enabled" in payload:
             settings.oidc_enabled = payload["oidc_enabled"]
         if "oidc_issuer" in payload:
@@ -115,6 +124,7 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
         if "oidc_redirect_url" in payload:
             settings.oidc_redirect_url = payload["oidc_redirect_url"]
     db.commit()
+    proxy_utils.set_runtime_trusted_proxies(getattr(settings, "trusted_proxy_ips", None))
     
     # Create Super Admin User
     admin_pwd_hash = auth.hash_password(admin_password)
@@ -148,7 +158,7 @@ def login(payload: dict, request: Request, response: Response, db: Session = Dep
     if not email or not password:
         raise HTTPException(status_code=400, detail="Email and password required")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     email_norm = str(email).strip().lower()
     if (
         not login_rate_limiter.check_and_record(f"login:{client_ip}:{email_norm}", 15, 60)
@@ -198,7 +208,7 @@ def totp_verify(payload: dict, request: Request, response: Response, db: Session
     if not verified_email:
         raise HTTPException(status_code=401, detail="Invalid or expired 2FA challenge")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     if (
         not totp_rate_limiter.check_and_record(f"totp:{client_ip}:{verified_email.lower()}", 10, 60)
         or not totp_rate_limiter.check_and_record(f"totp_acct:{verified_email.lower()}", 15, 300)
@@ -280,7 +290,7 @@ def totp_enable(payload: dict, request: Request, current_user: User = Depends(au
         if not current_password or not current_user.password_hash or not auth.verify_password(str(current_password), current_user.password_hash):
             raise HTTPException(status_code=401, detail="Current password verification required to enable 2FA")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     if not totp_rate_limiter.check_and_record(f"totp_enable:{current_user.id}:{client_ip}", 10, 60):
         raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait a minute.")
         
@@ -304,7 +314,7 @@ def totp_disable(payload: dict, request: Request, current_user: User = Depends(a
     if not code:
         raise HTTPException(status_code=400, detail="Verification code required")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     if (
         not totp_rate_limiter.check_and_record(f"totp_disable:{current_user.id}", 10, 60)
         or not totp_rate_limiter.check_and_record(f"totp_disable_ip:{client_ip}", 20, 60)
@@ -364,7 +374,7 @@ def get_oidc_url(request: Request, response: Response, db: Session = Depends(get
             expires_delta=timedelta(minutes=10),
             purpose="oidc_state",
         )
-        is_https = (request.url.scheme == "https")
+        is_https = proxy_utils.is_https_request(request, public_url=settings.public_url or "")
         response.set_cookie(
             key="polypress_oidc_state",
             value=state_nonce,
@@ -668,7 +678,7 @@ def forgot_password(payload: dict, request: Request, background_tasks: Backgroun
     if not email:
         raise HTTPException(status_code=400, detail="Email is required")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = proxy_utils.client_ip(request)
     if not password_reset_rate_limiter.check_and_record(f"forgot:{client_ip}:{email}", 10, 60):
         raise HTTPException(status_code=429, detail="Too many password reset requests. Please try again later.")
         
