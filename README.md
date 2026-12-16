@@ -103,3 +103,8 @@ To cleanly stop background services, delete Python virtual environment packages,
 ```bash
 ./uninstall.sh
 ```
+
+---
+
+### How this project is built:
+_I'm not a classically trained developer. I'm more of a project architect and manager. I work with several AI agents to build out code bases, fix bugs and maintain my projects. I take great care in their design, testing and hardening, though my lack of a traditional software background may show from time to time, so I appreciate all feedback! Everything I post in issues, PRs, emails or chat messages is written directly by me, never an agent._
