@@ -1,5 +1,5 @@
 # Direct dependencies (pinned to the versions the test suite was run against; Dependabot proposes bumps).
-fastapi==0.166.0
+fastapi==0.168.0
 uvicorn==0.56.0
 sqlalchemy==2.1.10
 cryptography==51.0.1
@@ -21,7 +21,7 @@ cffi==2.1.1
 charset-normalizer==3.5.3
 click==8.5.1
 h11==0.16.0
-idna==3.21
+idna==3.22
 joserfc==1.8.0
 opentelemetry-api==1.46.1
 pycparser==3.12
