@@ -843,6 +843,11 @@
                                 invalid_oidc_state: 'OIDC login failed: invalid or expired login state. Please try again.',
                                 no_email_claim: 'OIDC login failed: your identity provider did not return an email claim.',
                                 OIDC_disabled: 'OIDC login is disabled by the administrator.',
+                                oidc_authentication_failed: 'OIDC authentication failed. Check the PolyPress server logs for details.',
+                                account_disabled: 'OIDC login failed: your account has been deactivated by an administrator.',
+                                missing_oidc_code: 'OIDC login failed: authorization code was not returned by the identity provider.',
+                                domain_not_allowed: 'OIDC login failed: your email domain is not in the allowed OIDC domains whitelist.',
+                                local_account_only: 'OIDC login failed: this email is configured for local password authentication only.',
                             };
                             const displayErr = errMap[decodedErr] || decodedErr;
                             this.loginError = displayErr;
@@ -1512,6 +1517,7 @@
                     await this.saveCampaignDraft();
                     this.previewVariantId = this.activeEditorVariantId || 'A';
                     this.modals.campaignPreview = true;
+                    await this.$nextTick();
                     await this.updatePreviewIframe();
                     this.refreshIcons();
                 },
@@ -1710,11 +1716,22 @@
                 },
                 
                 async triggerOidcLogin() {
+                    this.loginError = '';
                     try {
                         const res = await fetch('/api/auth/oidc/url');
-                        const data = await res.json();
+                        let data = {};
+                        try {
+                            data = await res.json();
+                        } catch (_) {}
+                        if (!res.ok || !data.url) {
+                            const errMsg = data.detail || 'Failed to start OIDC login.';
+                            this.loginError = errMsg;
+                            this.showToast(errMsg, 'error');
+                            return;
+                        }
                         window.location.href = data.url;
                     } catch(e) {
+                        this.loginError = 'Failed to start OIDC redirect';
                         this.showToast('Failed to start OIDC redirect', 'error');
                     }
                 },

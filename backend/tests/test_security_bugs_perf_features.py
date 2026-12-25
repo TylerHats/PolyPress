@@ -2810,6 +2810,155 @@ class PolyPressComprehensiveTests(unittest.TestCase):
             app_js = f.read()
         self.assertIn("direct_send_opportunistic_tls", app_js)
 
+    def test_25_oidc_flow_csp_and_sandbox_iframes(self):
+        import urllib.parse
+
+        # 1. HTML CSP allows CDN source maps in connect-src
+        client = TestClient(main_mod.app)
+        home_res = client.get("/")
+        self.assertEqual(home_res.status_code, 200)
+        csp = home_res.headers.get("content-security-policy", "")
+        self.assertIn("connect-src 'self' https://unpkg.com https://cdn.jsdelivr.net", csp)
+
+        # 2. index.html conditionally mounts sandboxed iframes inside <template x-if=...>
+        with open(os.path.join(BACKEND_DIR, "static", "index.html"), "r", encoding="utf-8") as f:
+            index_html = f.read()
+        self.assertIn('<template x-if="modals.campaignPreview">', index_html)
+        self.assertIn('<iframe id="previewIframe" sandbox=""', index_html)
+        self.assertIn('<template x-if="modals.stats && showClickMapVisualizer">', index_html)
+        self.assertIn('<iframe id="clickMapIframe" sandbox="allow-same-origin"', index_html)
+
+        # 3. End-to-end mocked OIDC flow + error redirect mapping
+        db = db_mod.SessionLocal()
+        saved_settings = {}
+        created_emails = ["oidc_test_25@alpha.example.org", "local_test_25@alpha.example.org", "blocked_25@denied.example.net"]
+        try:
+            gs = db.query(db_mod.GlobalSettings).first()
+            if not gs:
+                gs = db_mod.GlobalSettings()
+                db.add(gs)
+                db.commit()
+                db.refresh(gs)
+            for field in (
+                "oidc_enabled",
+                "oidc_issuer",
+                "oidc_client_id",
+                "oidc_client_secret",
+                "oidc_require_email_verified",
+                "allowed_domains",
+                "public_url",
+            ):
+                saved_settings[field] = getattr(gs, field, None)
+
+            gs.oidc_enabled = True
+            gs.oidc_issuer = "https://idp.example.com"
+            gs.oidc_client_id = "polypress-test"
+            gs.oidc_client_secret = "polypress-secret"
+            gs.oidc_require_email_verified = False
+            gs.allowed_domains = None
+            gs.public_url = "https://polypress.example.com"
+
+            oidc_u = db_mod.User(
+                email="oidc_test_25@alpha.example.org",
+                name="OIDC Test User",
+                role="super_admin",
+                auth_type="oidc",
+                is_active=True,
+            )
+            local_u = db_mod.User(
+                email="local_test_25@alpha.example.org",
+                name="Local Test User",
+                role="tenant_user",
+                auth_type="local",
+                password_hash=auth_mod.hash_password("Pass1234!"),
+                is_active=True,
+            )
+            db.add_all([oidc_u, local_u])
+            db.commit()
+
+            def _make_fake_http(userinfo_payload):
+                def _fake_http(req, url, **kwargs):
+                    m = MagicMock()
+                    m.raise_for_status = lambda: None
+                    if url.endswith(".well-known/openid-configuration"):
+                        m.json.return_value = {
+                            "authorization_endpoint": "https://idp.example.com/auth",
+                            "token_endpoint": "https://idp.example.com/token",
+                            "userinfo_endpoint": "https://idp.example.com/userinfo",
+                        }
+                    elif "token" in url:
+                        m.json.return_value = {"access_token": "tok-test-25"}
+                    elif "userinfo" in url:
+                        m.json.return_value = userinfo_payload
+                    return m
+                return _fake_http
+
+            https_client = TestClient(main_mod.app, base_url="https://polypress.example.com")
+            with patch("routes.auth_routes.is_safe_outbound_url", return_value=(True, "")):
+                # 3a. Success path
+                with patch(
+                    "routes.auth_routes.safe_http_request",
+                    side_effect=_make_fake_http({"email": "oidc_test_25@alpha.example.org", "name": "OIDC Test User", "email_verified": True}),
+                ):
+                    r_url = https_client.get("/api/auth/oidc/url")
+                    self.assertEqual(r_url.status_code, 200, r_url.text)
+                    state_val = urllib.parse.parse_qs(urllib.parse.urlparse(r_url.json()["url"]).query)["state"][0]
+                    r_cb = https_client.get(
+                        f"/api/auth/oidc/callback?code=abc&state={urllib.parse.quote(state_val)}",
+                        follow_redirects=False,
+                    )
+                    self.assertIn(r_cb.status_code, (302, 307))
+                    self.assertEqual(r_cb.headers.get("location"), "/#/")
+                    set_cookies = r_cb.headers.get_list("set-cookie")
+                    session_cookies = [c for c in set_cookies if c.startswith("polypress_session=")]
+                    self.assertTrue(session_cookies, set_cookies)
+                    self.assertIn("Secure", session_cookies[0])
+                    cleared_state = [c for c in set_cookies if c.startswith("polypress_oidc_state=")]
+                    self.assertTrue(cleared_state, set_cookies)
+                    self.assertIn("Max-Age=0", cleared_state[0])
+                    r_me = https_client.get("/api/auth/me")
+                    self.assertEqual(r_me.status_code, 200, r_me.text)
+                    self.assertEqual(r_me.json()["email"], "oidc_test_25@alpha.example.org")
+
+                # 3b. Local-account-only collision redirects to local_account_only
+                with patch(
+                    "routes.auth_routes.safe_http_request",
+                    side_effect=_make_fake_http({"email": "local_test_25@alpha.example.org", "name": "Local Test User", "email_verified": True}),
+                ):
+                    r_url2 = https_client.get("/api/auth/oidc/url")
+                    self.assertEqual(r_url2.status_code, 200)
+                    state_val2 = urllib.parse.parse_qs(urllib.parse.urlparse(r_url2.json()["url"]).query)["state"][0]
+                    r_cb2 = https_client.get(
+                        f"/api/auth/oidc/callback?code=abc&state={urllib.parse.quote(state_val2)}",
+                        follow_redirects=False,
+                    )
+                    self.assertEqual(r_cb2.headers.get("location"), "/#/login?error=local_account_only")
+
+                # 3c. Disallowed email domain redirects to domain_not_allowed
+                gs.allowed_domains = "alpha.example.org"
+                db.commit()
+                with patch(
+                    "routes.auth_routes.safe_http_request",
+                    side_effect=_make_fake_http({"email": "blocked_25@denied.example.net", "name": "Blocked User", "email_verified": True}),
+                ):
+                    r_url3 = https_client.get("/api/auth/oidc/url")
+                    self.assertEqual(r_url3.status_code, 200)
+                    state_val3 = urllib.parse.parse_qs(urllib.parse.urlparse(r_url3.json()["url"]).query)["state"][0]
+                    r_cb3 = https_client.get(
+                        f"/api/auth/oidc/callback?code=abc&state={urllib.parse.quote(state_val3)}",
+                        follow_redirects=False,
+                    )
+                    self.assertEqual(r_cb3.headers.get("location"), "/#/login?error=domain_not_allowed")
+        finally:
+            if saved_settings:
+                gs = db.query(db_mod.GlobalSettings).first()
+                if gs:
+                    for field, val in saved_settings.items():
+                        setattr(gs, field, val)
+            db.query(db_mod.User).filter(db_mod.User.email.in_(created_emails)).delete(synchronize_session=False)
+            db.commit()
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

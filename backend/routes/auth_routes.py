@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Request, Response, BackgroundTasks
 from fastapi.responses import RedirectResponse
 import requests
+import logging
 import os
 import secrets
 import hmac
@@ -26,6 +27,17 @@ from security_utils import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+_logger = logging.getLogger("polypress.auth")
+
+
+def _clear_oidc_state_cookie(resp: Response, is_https: bool) -> None:
+    resp.delete_cookie(
+        "polypress_oidc_state",
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
 
 @router.get("/setup/status")
 def get_setup_status(db: Session = Depends(get_db)):
@@ -412,10 +424,12 @@ def oidc_callback(
     if not settings or not settings.oidc_enabled:
         return RedirectResponse(url="/#/login?error=OIDC_disabled")
 
+    is_https = proxy_utils.is_https_request(request, public_url=settings.public_url or "")
+
     cookie_nonce = request.cookies.get("polypress_oidc_state")
     if not state or not cookie_nonce:
         resp = RedirectResponse(url="/#/login?error=invalid_oidc_state")
-        resp.delete_cookie("polypress_oidc_state", path="/")
+        _clear_oidc_state_cookie(resp, is_https)
         return resp
 
     try:
@@ -423,17 +437,17 @@ def oidc_callback(
         token_nonce = state_payload.get("nonce")
         if state_payload.get("purpose") != "oidc_state" or not token_nonce or not hmac.compare_digest(str(cookie_nonce), str(token_nonce)):
             resp = RedirectResponse(url="/#/login?error=invalid_oidc_state")
-            resp.delete_cookie("polypress_oidc_state", path="/")
+            _clear_oidc_state_cookie(resp, is_https)
             return resp
     except jwt.PyJWTError:
         resp = RedirectResponse(url="/#/login?error=invalid_oidc_state")
-        resp.delete_cookie("polypress_oidc_state", path="/")
+        _clear_oidc_state_cookie(resp, is_https)
         return resp
 
     if error or not code:
         err_key = (error or "missing_oidc_code")[:80]
         resp = RedirectResponse(url=f"/#/login?error={urllib.parse.quote(err_key, safe='')}")
-        resp.delete_cookie("polypress_oidc_state", path="/")
+        _clear_oidc_state_cookie(resp, is_https)
         return resp
         
     try:
@@ -478,36 +492,50 @@ def oidc_callback(
         is_verified = (ev_val is True) or (isinstance(ev_val, str) and ev_val.strip().lower() == "true")
         if require_verified and not is_verified:
             resp = RedirectResponse(url="/#/login?error=email_not_verified")
-            resp.delete_cookie("polypress_oidc_state", path="/")
+            _clear_oidc_state_cookie(resp, is_https)
             return resp
         
         email = userinfo.get("email")
         if not email:
             resp = RedirectResponse(url="/#/login?error=no_email_claim")
-            resp.delete_cookie("polypress_oidc_state", path="/")
+            _clear_oidc_state_cookie(resp, is_https)
             return resp
 
         name = userinfo.get("name") or userinfo.get("preferred_username") or email.split("@")[0]
         user = auth.process_oidc_user(db, email, name, userinfo)
         if not user.is_active:
             resp = RedirectResponse(url="/#/login?error=account_disabled")
-            resp.delete_cookie("polypress_oidc_state", path="/")
+            _clear_oidc_state_cookie(resp, is_https)
             return resp
 
         session_token = auth.create_user_access_token(user)
         resp = RedirectResponse(url="/#/")
-        auth.set_auth_cookie(resp, session_token, request)
-        resp.delete_cookie("polypress_oidc_state", path="/")
+        auth.set_auth_cookie(resp, session_token, request, public_url=settings.public_url or "")
+        _clear_oidc_state_cookie(resp, is_https)
         return resp
         
     except PermissionError:
         resp = RedirectResponse(url="/#/login?error=account_disabled")
-        resp.delete_cookie("polypress_oidc_state", path="/")
+        _clear_oidc_state_cookie(resp, is_https)
+        return resp
+    except HTTPException as http_exc:
+        detail_low = str(http_exc.detail or "").lower()
+        if "local credentials" in detail_low:
+            err_key = "local_account_only"
+        elif "deactivated" in detail_low:
+            err_key = "account_disabled"
+        elif "whitelist" in detail_low:
+            err_key = "domain_not_allowed"
+        else:
+            err_key = "oidc_authentication_failed"
+        _logger.warning("OIDC callback rejected (%s): %s", http_exc.status_code, http_exc.detail)
+        resp = RedirectResponse(url=f"/#/login?error={err_key}")
+        _clear_oidc_state_cookie(resp, is_https)
         return resp
     except Exception as e:
-        print(f"OIDC callback error: {e}")
+        _logger.warning("OIDC callback error: %s", e)
         resp = RedirectResponse(url="/#/login?error=oidc_authentication_failed")
-        resp.delete_cookie("polypress_oidc_state", path="/")
+        _clear_oidc_state_cookie(resp, is_https)
         return resp
 
 @router.get("/me")

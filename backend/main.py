@@ -298,7 +298,7 @@ async def static_cache_and_schema_guard(request: Request, call_next):
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' https://fonts.gstatic.com data:; "
             "img-src 'self' data: https: http:; "
-            "connect-src 'self'; "
+            "connect-src 'self' https://unpkg.com https://cdn.jsdelivr.net; "
             "object-src 'none'; "
             "base-uri 'self'; "
             f"frame-ancestors {frame_ancestors}"
