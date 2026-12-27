@@ -2,7 +2,7 @@
 
 PolyPress is a self-hosted, multi-tenant email newsletter platform and direct MTA featuring high-throughput multi-domain SMTP connection pooling, automated bot/security scanner protection, MultiFernet encryption at rest for stored credentials, HMAC-signed VERP bounce correlation with a tenant-wide global suppression list, durable outbound webhooks with replay-resistant signatures, a pre-flight deliverability linter, a visual block designer, outbox queue management, and a non-root (`UID 1000`) multi-arch container runtime.
 
-This repository hosts the official Docker image (`v1.13.0`) for PolyPress.
+This repository hosts the official Docker image (`v1.14.0`) for PolyPress.
 
 ### Supported Platforms
 
@@ -13,7 +13,7 @@ This repository hosts the official Docker image (`v1.13.0`) for PolyPress.
 
 Images are published to Docker Hub (`tylerhats/polypress`) and GitHub Container Registry (`ghcr.io/tylerhats/polypress`) with the same tags:
 
-*   `v1.13.0`: exact release
+*   `v1.14.0`: exact release
 *   `v1.13` and `v1`: track the latest patch / minor release
 *   `latest`: latest stable release
 
@@ -96,6 +96,7 @@ To ensure your database and assets are not lost when updating or restarting the 
 *   `POLYPRESS_ALLOW_LOCAL_MAIL=true`: Permit loopback SMTP/IMAP relay hosts (`127.0.0.1`, `::1`).
 *   `POLYPRESS_ALLOW_PRIVATE_WEBHOOKS=true`: Permit private/loopback targets for outbound webhook subscriptions and external backup URLs.
 *   `POLYPRESS_ALLOW_PRIVATE_MX=true`: Permit private/loopback MX targets in Direct Send mode (off by default).
+*   `POLYPRESS_DISABLE_IPV6=true`: Force IPv4-only DNS resolution and outbound connections program-wide (overrides the Global Settings **Disable IPv6** toggle at runtime). When unset, PolyPress automatically probes outbound IPv6 availability on first install/launch and disables IPv6 if unavailable to prevent `Errno 101` / `Errno 99` failures in IPv4-only Docker/WireGuard environments.
 *   `DATABASE_URL`: SQLAlchemy URL of the main database (`sqlite:////app/data/polypress.db` in the bundled compose file).
 *   `HISTORY_DATABASE_URL`: SQLAlchemy URL of the separate analytics history database (`historical_metrics`). Defaults to `polypress_history.db` next to the main SQLite database (inside `/app/data`). If you override it, keep it on a mounted volume; backups and restores use the path it resolves to.
 *   `POLYPRESS_MAX_BACKUP_MB`: Maximum size in MB of a backup `.zip` accepted by the restore upload endpoint (default `512`; larger uploads get HTTP 413).

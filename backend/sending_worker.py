@@ -12,6 +12,7 @@ from email.utils import formataddr, formatdate, make_msgid
 from email.charset import Charset, QP
 from email.policy import SMTP
 import re
+import errno
 import socket
 import dns.resolver
 try:
@@ -31,7 +32,7 @@ from routes.campaign_routes import (
     order_subscribers_for_queue,
     get_effective_ab_variants,
 )
-from security_utils import is_safe_mail_host, resolve_safe_mx_ips
+from security_utils import is_safe_mail_host, resolve_safe_mx_ips, is_ipv6_disabled
 from suppression_service import add_suppression, get_suppressed_email_set, is_suppressed, normalize_email
 import auth
 import linear_text
@@ -74,6 +75,7 @@ def get_cached_global_settings(force_refresh: bool = False) -> dict:
                 "public_url": gs.public_url if gs else None,
                 "max_global_sending_threads": (gs.max_global_sending_threads or 50) if (gs and gs.max_global_sending_threads) else 50,
                 "max_domain_sending_threads": (gs.max_domain_sending_threads or 20) if (gs and gs.max_domain_sending_threads) else 20,
+                "disable_ipv6": bool(getattr(gs, "disable_ipv6", False)) if gs else False,
             }
             _gs_cache_data = snapshot
             _gs_cache_ts = time.monotonic()
@@ -271,6 +273,19 @@ def parse_smtp_exception(e: Exception) -> tuple[bool, int, str, bool]:
         is_transient = True
         code = 454
         msg = f"TLS / SSL Handshake Error: {str(e)}"
+    elif isinstance(e, OSError) and getattr(e, "errno", None) in (
+        errno.ENETUNREACH,
+        errno.EADDRNOTAVAIL,
+        errno.EAFNOSUPPORT,
+        errno.EHOSTUNREACH,
+    ):
+        is_transient = True
+        code = 451
+        msg = (
+            "Network Unreachable / Address Unavailable "
+            "(enable 'Disable IPv6' in Global Settings if on an IPv4-only host): "
+            f"{str(e)}"
+        )
     elif isinstance(e, (socket.timeout, TimeoutError, ConnectionRefusedError, ConnectionResetError, OSError)):
         is_transient = True
         code = 408
@@ -470,6 +485,8 @@ def send_direct_mta(item: QueueItem, tenant: Tenant, body_html_override: str = N
         last_err = None
         permanent_bounce_err = None
         last_block_reason = None
+        skip_ipv6_for_attempt = is_ipv6_disabled()
+        ipv6_only_skipped = False
         for mx_host in mx_hosts:
             safe_ok, block_reason, safe_ips = resolve_safe_mx_ips(mx_host)
             if not safe_ok or not safe_ips:
@@ -477,6 +494,12 @@ def send_direct_mta(item: QueueItem, tenant: Tenant, body_html_override: str = N
                 last_block_reason = block_reason
                 continue
             ordered_ips = sorted(safe_ips, key=lambda ip: (1 if ":" in ip else 0))
+            if skip_ipv6_for_attempt:
+                ordered_ips = [ip for ip in ordered_ips if ":" not in ip]
+                if not ordered_ips:
+                    logger.warning(f"Skipping MX host '{mx_host}' for {item.email}: IPv6 unavailable/disabled and no IPv4 address available")
+                    ipv6_only_skipped = True
+                    continue
             for target_ip in ordered_ips:
                 server = None
                 try:
@@ -503,13 +526,23 @@ def send_direct_mta(item: QueueItem, tenant: Tenant, body_html_override: str = N
                         last_err = e
                         break
                     logger.warning(f"Connection to MX {mx_host} ({target_ip}) failed: {e}")
-                    last_err = e
+                    is_ipv6_unavail = (
+                        ":" in target_ip
+                        and isinstance(e, OSError)
+                        and getattr(e, "errno", None) in (errno.ENETUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT)
+                    )
+                    if is_ipv6_unavail:
+                        skip_ipv6_for_attempt = True
+                    if last_err is None or not is_ipv6_unavail:
+                        last_err = e
             if connected or permanent_bounce_err is not None:
                 break
 
         if not connected:
             if permanent_bounce_err is not None:
                 raise permanent_bounce_err
+            if last_err is None and ipv6_only_skipped:
+                return False, True, 451, "No IPv4 MX addresses available while IPv6 is disabled", False
             if last_err is None and last_block_reason:
                 return False, False, 550, f"Blocked unsafe MX target: {last_block_reason}", False
             raise last_err or Exception("All MX delivery attempts failed")

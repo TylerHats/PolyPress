@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import errno
 import html as html_lib
 import ipaddress
 import os
@@ -19,6 +20,128 @@ import urllib3.util.connection
 _ZERO_NET_V4 = ipaddress.IPv4Network("0.0.0.0/8")
 _ALIBABA_IMDS_IP = ipaddress.ip_address("100.100.100.200")
 
+_RUNTIME_DISABLE_IPV6: bool = False
+_ORIG_SOCKET_GETADDRINFO = socket.getaddrinfo
+
+
+def is_ipv6_env_locked() -> bool:
+    """Return True when POLYPRESS_DISABLE_IPV6 is explicitly set in the environment."""
+    return bool((os.environ.get("POLYPRESS_DISABLE_IPV6") or "").strip())
+
+
+def is_ipv6_disabled() -> bool:
+    """Return True when IPv6 should be disabled for outbound DNS/network connections."""
+    env_val = (os.environ.get("POLYPRESS_DISABLE_IPV6") or "").strip().lower()
+    if env_val in ("true", "1", "yes"):
+        return True
+    if env_val in ("false", "0", "no"):
+        return False
+    return bool(_RUNTIME_DISABLE_IPV6)
+
+
+def set_runtime_disable_ipv6(disabled: Optional[bool]) -> None:
+    """Update the DB-backed runtime IPv6 toggle used when POLYPRESS_DISABLE_IPV6 is unset."""
+    global _RUNTIME_DISABLE_IPV6
+    _RUNTIME_DISABLE_IPV6 = bool(disabled)
+
+
+def probe_ipv6_outbound_available(active_tcp_probe: bool = True, timeout: float = 1.5) -> tuple[bool, str]:
+    """
+    Detect whether the host/container has usable outbound IPv6 connectivity.
+    1. Checks socket.has_ipv6 and performs an instant UDP route check against a global IPv6 address.
+    2. Verifies the chosen source address is globally routable (not loopback/link-local/ULA).
+    3. Optionally verifies TCP reachability to catch blackholed IPv6 routes (only flips False when
+       IPv4 succeeds while IPv6 fails/times out, so airgapped hosts are not falsely disabled).
+    """
+    if not getattr(socket, "has_ipv6", False):
+        return False, "Python/OS has no IPv6 support"
+
+    probe_v6_targets = ("2606:4700:4700::1111", "2001:4860:4860::8888")
+    selected_target = None
+    last_route_err = None
+    src_ip_str = ""
+    for target in probe_v6_targets:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            sock.connect((target, 53))
+            src_ip_str = sock.getsockname()[0].split("%", 1)[0]
+            selected_target = target
+            break
+        except OSError as exc:
+            last_route_err = exc
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    if not selected_target:
+        return False, f"No outbound IPv6 route ({last_route_err})"
+
+    try:
+        src_ip = ipaddress.ip_address(src_ip_str)
+    except ValueError:
+        return False, f"Invalid IPv6 source address ({src_ip_str})"
+
+    if src_ip.is_loopback or src_ip.is_link_local or src_ip.is_unspecified or src_ip.is_private or not src_ip.is_global:
+        return False, f"No globally routable IPv6 source address ({src_ip})"
+
+    if not active_tcp_probe:
+        return True, f"Kernel reports global IPv6 route via {src_ip}"
+
+    v6_tcp = None
+    try:
+        v6_tcp = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        v6_tcp.settimeout(timeout)
+        v6_tcp.connect((selected_target, 443))
+        return True, "Outbound IPv6 connectivity verified"
+    except OSError as v6_err:
+        if getattr(v6_err, "errno", None) in (
+            errno.ENETUNREACH,
+            errno.EADDRNOTAVAIL,
+            errno.EAFNOSUPPORT,
+            errno.EHOSTUNREACH,
+        ):
+            return False, f"Outbound IPv6 TCP unavailable ({v6_err})"
+        v4_tcp = None
+        try:
+            v4_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            v4_tcp.settimeout(timeout)
+            v4_tcp.connect(("1.1.1.1", 443))
+            return False, f"Outbound IPv6 timed out/failed while IPv4 succeeded ({v6_err})"
+        except OSError:
+            return True, "Offline/firewalled probe; kernel reports global IPv6 route"
+        finally:
+            if v4_tcp is not None:
+                try:
+                    v4_tcp.close()
+                except Exception:
+                    pass
+    finally:
+        if v6_tcp is not None:
+            try:
+                v6_tcp.close()
+            except Exception:
+                pass
+
+
+def _ipv4_aware_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if (
+        is_ipv6_disabled()
+        and family == socket.AF_UNSPEC
+        and host is not None
+        and not (flags & socket.AI_PASSIVE)
+    ):
+        family = socket.AF_INET
+    return _ORIG_SOCKET_GETADDRINFO(host, port, family, type, proto, flags)
+
+
+if socket.getaddrinfo is not _ipv4_aware_getaddrinfo:
+    socket.getaddrinfo = _ipv4_aware_getaddrinfo
+
+
 _PINNED_DNS_TLS = threading.local()
 _ORIG_URLLIB3_CREATE_CONNECTION = urllib3.util.connection.create_connection
 
@@ -30,12 +153,21 @@ def _pinned_urllib3_create_connection(address, *args, **kwargs):
         clean = str(host or "").strip("[]").lower()
         pinned_ips = pins.get(clean)
         if pinned_ips:
+            effective_ips = [ip for ip in pinned_ips if ":" not in ip] if is_ipv6_disabled() else list(pinned_ips)
+            if not effective_ips:
+                raise OSError(errno.ENETUNREACH, f"IPv6 is disabled and no IPv4 address is available for {host}")
+            effective_ips = sorted(effective_ips, key=lambda ip: (1 if ":" in ip else 0))
             last_err = None
-            for ip_str in pinned_ips:
+            for ip_str in effective_ips:
                 try:
                     return _ORIG_URLLIB3_CREATE_CONNECTION((ip_str, port), *args, **kwargs)
                 except OSError as exc:
-                    last_err = exc
+                    is_v6_unavail = (
+                        ":" in ip_str
+                        and getattr(exc, "errno", None) in (errno.ENETUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT)
+                    )
+                    if last_err is None or not is_v6_unavail:
+                        last_err = exc
             if last_err is not None:
                 raise last_err
     return _ORIG_URLLIB3_CREATE_CONNECTION(address, *args, **kwargs)
@@ -69,7 +201,8 @@ def _resolve_host_ips(hostname: str) -> list:
     except ValueError:
         pass
 
-    infos = socket.getaddrinfo(clean_host, None, type=socket.SOCK_STREAM)
+    fam = socket.AF_INET if is_ipv6_disabled() else socket.AF_UNSPEC
+    infos = socket.getaddrinfo(clean_host, None, family=fam, type=socket.SOCK_STREAM)
     ips = []
     seen = set()
     for info in infos:
@@ -151,6 +284,7 @@ def resolve_safe_url_ips(url: str, allow_private: bool = False) -> tuple[bool, s
     if not ips:
         return False, f"Could not resolve hostname: {hostname}", []
 
+    disable_v6 = is_ipv6_disabled()
     safe_ips: list[str] = []
     for ip_obj in ips:
         ok, reason = _check_ip_safety(
@@ -161,7 +295,16 @@ def resolve_safe_url_ips(url: str, allow_private: bool = False) -> tuple[bool, s
         )
         if not ok:
             return False, reason, []
+        if disable_v6:
+            if isinstance(ip_obj, ipaddress.IPv6Address):
+                if ip_obj.ipv4_mapped is not None:
+                    ip_obj = ip_obj.ipv4_mapped
+                else:
+                    continue
         safe_ips.append(str(ip_obj))
+
+    if disable_v6 and not safe_ips:
+        return False, f"IPv6 is disabled in Global Settings and no IPv4 address is available for {hostname}", []
 
     return True, "", safe_ips
 
@@ -200,6 +343,8 @@ def is_safe_mail_host(host: str) -> tuple[bool, str]:
     if not ips:
         return False, f"Could not resolve mail host: {cleaned}"
 
+    disable_v6 = is_ipv6_disabled()
+    ipv4_found = False
     for ip_obj in ips:
         ok, reason = _check_ip_safety(
             ip_obj,
@@ -209,6 +354,11 @@ def is_safe_mail_host(host: str) -> tuple[bool, str]:
         )
         if not ok:
             return False, reason
+        if isinstance(ip_obj, ipaddress.IPv4Address) or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None):
+            ipv4_found = True
+
+    if disable_v6 and not ipv4_found:
+        return False, f"IPv6 is disabled in Global Settings and no IPv4 address is available for {cleaned}"
 
     return True, ""
 
@@ -237,6 +387,7 @@ def resolve_safe_mx_ips(host: str) -> tuple[bool, str, list[str]]:
     if not ips:
         return False, f"Could not resolve MX host: {cleaned}", []
 
+    disable_v6 = is_ipv6_disabled()
     safe_ips: list[str] = []
     for ip_obj in ips:
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
@@ -254,7 +405,13 @@ def resolve_safe_mx_ips(host: str) -> tuple[bool, str, list[str]]:
             if not ip_obj.is_global:
                 return False, f"Blocked non-global MX address: {ip_obj}", []
 
+        if disable_v6 and isinstance(ip_obj, ipaddress.IPv6Address):
+            continue
+
         safe_ips.append(str(ip_obj))
+
+    if disable_v6 and not safe_ips:
+        return False, f"IPv6 is disabled in Global Settings and no IPv4 address is available for {cleaned}", []
 
     return True, "", safe_ips
 

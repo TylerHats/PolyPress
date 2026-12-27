@@ -113,6 +113,17 @@
                                      <input type="text" x-model="globalSettings.sending_ip_override" :placeholder="detectedPublicIp ? detectedPublicIp + ' (Detected)' : 'detecting... (Detected)'">
                                      <span style="font-size: 11px; color: var(--text-muted);">Override the auto-detected server public IP used for host-wide reverse DNS PTR and SPF checks in tenant diagnostics.</span>
                                  </div>
+                                 <div class="toggle-field" style="margin-top: 5px;">
+                                     <input type="checkbox" x-model="globalSettings.disable_ipv6" style="display:none;">
+                                     <div class="toggle-switch" @click="globalSettings.disable_ipv6 = !globalSettings.disable_ipv6"></div>
+                                     <div>
+                                         <div style="font-weight:600;">Disable IPv6 (Force IPv4-Only Outbound Connections)</div>
+                                         <div style="font-size: 11px; color: var(--text-muted);">Forces outbound DNS and connections (Direct Send MX, SMTP relays, IMAP bounce checks, OIDC, webhooks, and updates) to use IPv4 only to prevent <code>Errno 101</code> / <code>Errno 99</code> errors in IPv4-only Docker, WireGuard, or VPS environments. PolyPress automatically probes outbound IPv6 on first install/launch and enables this setting if IPv6 is unavailable.</div>
+                                         <span x-show="globalSettings.disable_ipv6_env_locked" style="font-size: 11px; color: #fbbf24; display: block; margin-top: 4px;">
+                                             Note: The POLYPRESS_DISABLE_IPV6 environment variable overrides this database value at runtime.
+                                         </span>
+                                     </div>
+                                 </div>
                                 
                                  <!-- Worker Engine & Thread Scaling -->
                                  <div style="border-top: 1px dashed var(--border-glass); padding-top: 15px; margin-top: 10px; display: flex; flex-direction: column; gap: 15px;">

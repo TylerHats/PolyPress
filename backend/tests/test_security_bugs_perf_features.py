@@ -2959,6 +2959,277 @@ class PolyPressComprehensiveTests(unittest.TestCase):
             db.commit()
             db.close()
 
+    def test_26_global_disable_ipv6_setting_and_network_enforcement(self):
+        import errno
+        import ipaddress
+        import socket
+        import security_utils
+        import sending_worker
+        from types import SimpleNamespace
+
+        self._seed_two_tenants()
+        client = TestClient(main_mod.app)
+        hdr_sa = self._auth_headers("super@example.org")
+        saved_env = os.environ.get("POLYPRESS_DISABLE_IPV6")
+        db = db_mod.SessionLocal()
+        saved_db_val = False
+        try:
+            os.environ.pop("POLYPRESS_DISABLE_IPV6", None)
+            gs = db.query(db_mod.GlobalSettings).first()
+            saved_db_val = bool(getattr(gs, "disable_ipv6", False)) if gs else False
+            if gs:
+                gs.disable_ipv6 = False
+                db.commit()
+            security_utils.set_runtime_disable_ipv6(False)
+
+            # 1. Defaults to False and persists via /api/tenants/global-settings
+            r_get = client.get("/api/tenants/global-settings", headers=hdr_sa)
+            self.assertEqual(r_get.status_code, 200, r_get.text)
+            self.assertIs(r_get.json().get("disable_ipv6"), False)
+            self.assertIs(r_get.json().get("disable_ipv6_env_locked"), False)
+            self.assertFalse(security_utils.is_ipv6_disabled())
+
+            r_put = client.put("/api/tenants/global-settings", headers=hdr_sa, json={"disable_ipv6": True})
+            self.assertEqual(r_put.status_code, 200, r_put.text)
+            self.assertIs(r_put.json().get("disable_ipv6"), True)
+            self.assertTrue(security_utils.is_ipv6_disabled())
+
+            # 2. POLYPRESS_DISABLE_IPV6 overrides DB setting and sets disable_ipv6_env_locked
+            os.environ["POLYPRESS_DISABLE_IPV6"] = "false"
+            self.assertFalse(security_utils.is_ipv6_disabled())
+            r_env_false = client.get("/api/tenants/global-settings", headers=hdr_sa)
+            self.assertIs(r_env_false.json().get("disable_ipv6_env_locked"), True)
+
+            os.environ["POLYPRESS_DISABLE_IPV6"] = "true"
+            self.assertTrue(security_utils.is_ipv6_disabled())
+            os.environ.pop("POLYPRESS_DISABLE_IPV6", None)
+            self.assertTrue(security_utils.is_ipv6_disabled())
+
+            # 3. socket.getaddrinfo wrapper forces AF_INET for outbound lookups, preserves AF_UNSPEC for AI_PASSIVE
+            captured_calls = []
+
+            def _fake_orig_gai(host, port, family=0, type=0, proto=0, flags=0):
+                captured_calls.append((host, port, family, flags))
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0))]
+
+            with patch.object(security_utils, "_ORIG_SOCKET_GETADDRINFO", side_effect=_fake_orig_gai):
+                socket.getaddrinfo("example.com", 25)
+                socket.getaddrinfo(None, 8000, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+            self.assertEqual(captured_calls[0][2], socket.AF_INET)
+            self.assertEqual(captured_calls[1][2], socket.AF_UNSPEC)
+
+            # 4. resolve_safe_mx_ips & resolve_safe_url_ips filter IPv6, reject pure-IPv6 literals, preserve SSRF checks
+            with patch(
+                "security_utils._resolve_host_ips",
+                return_value=[
+                    ipaddress.ip_address("142.250.80.26"),
+                    ipaddress.ip_address("2607:f8b0:4004:c07::1a"),
+                ],
+            ):
+                ok_mx, _reason_mx, mx_ips = security_utils.resolve_safe_mx_ips("gmail-smtp-in.l.google.com")
+                self.assertTrue(ok_mx)
+                self.assertEqual(mx_ips, ["142.250.80.26"])
+
+                ok_url, _reason_url, url_ips = security_utils.resolve_safe_url_ips("https://example.com/hook")
+                self.assertTrue(ok_url)
+                self.assertEqual(url_ips, ["142.250.80.26"])
+
+            ok_v6_only, reason_v6_only, ips_v6_only = security_utils.resolve_safe_mx_ips("2607:f8b0:4004:c07::1a")
+            self.assertFalse(ok_v6_only)
+            self.assertIn("IPv6 is disabled", reason_v6_only)
+            self.assertEqual(ips_v6_only, [])
+
+            ok_loop, reason_loop = security_utils.is_safe_outbound_url("http://[::1]/")
+            self.assertFalse(ok_loop)
+            self.assertIn("blocked", reason_loop.lower())
+            self.assertNotIn("ipv6 is disabled", reason_loop.lower())
+
+            # 5. send_direct_mta skips IPv6 MX IPs when disable_ipv6=True
+            item = SimpleNamespace(
+                id=999,
+                tenant_id=1,
+                campaign_id=0,
+                subscriber_id=0,
+                email="user@gmail.com",
+                subject="IPv6 test",
+                body_html="<p>Hi</p>",
+            )
+            tenant = SimpleNamespace(
+                id=1,
+                name="TestTenant",
+                dkim_domain="alpha.example.org",
+                dkim_selector="polypress",
+                dkim_private_key=None,
+                mta_from_prefix="noreply",
+                bounce_email=None,
+                verp_enabled=False,
+                direct_send_opportunistic_tls=True,
+                smtp_host=None,
+            )
+            attempted_ips = []
+
+            def _fake_smtp_skip_v6(host, port, timeout=15.0):
+                attempted_ips.append(host)
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+            with patch("sending_worker.get_mx_records", return_value=["gmail-smtp-in.l.google.com"]), \
+                 patch(
+                     "sending_worker.resolve_safe_mx_ips",
+                     return_value=(True, "", ["142.250.80.26", "2607:f8b0:4004:c07::1a"]),
+                 ), \
+                 patch("sending_worker.smtplib.SMTP", side_effect=_fake_smtp_skip_v6):
+                ok_send, _tr, _code, _msg, _b = sending_worker.send_direct_mta(item, tenant)
+                self.assertFalse(ok_send)
+            self.assertEqual(attempted_ips, ["142.250.80.26"])
+
+            # 5b. With disable_ipv6=False, IPv6 ENETUNREACH/EADDRNOTAVAIL does not overwrite a real IPv4 SMTP error
+            security_utils.set_runtime_disable_ipv6(False)
+            import smtplib as _smtplib
+
+            for v6_errno in (errno.ENETUNREACH, errno.EADDRNOTAVAIL):
+                def _fake_smtp_preserve(host, port, timeout=15.0, _e=v6_errno):
+                    if ":" in host:
+                        raise OSError(_e, "IPv6 unavailable")
+                    raise _smtplib.SMTPResponseException(421, b"Try again later")
+
+                with patch("sending_worker.get_mx_records", return_value=["gmail-smtp-in.l.google.com"]), \
+                     patch(
+                         "sending_worker.resolve_safe_mx_ips",
+                         return_value=(True, "", ["142.250.80.26", "2607:f8b0:4004:c07::1a"]),
+                     ), \
+                     patch("sending_worker.smtplib.SMTP", side_effect=_fake_smtp_preserve):
+                    ok_send2, is_tr2, code2, msg2, _b2 = sending_worker.send_direct_mta(item, tenant)
+                    self.assertFalse(ok_send2)
+                    self.assertTrue(is_tr2)
+                    self.assertEqual(code2, 421)
+                    self.assertIn("Try again later", msg2)
+
+            # 6. Admin UI & JS wire disable_ipv6 and disable_ipv6_env_locked
+            with open(os.path.join(BACKEND_DIR, "static", "templates", "admin.html"), "r", encoding="utf-8") as f:
+                admin_html = f.read()
+            self.assertIn("disable_ipv6", admin_html)
+            self.assertIn("disable_ipv6_env_locked", admin_html)
+            with open(os.path.join(BACKEND_DIR, "static", "app.js"), "r", encoding="utf-8") as f:
+                app_js = f.read()
+            self.assertIn("disable_ipv6", app_js)
+            self.assertIn("disable_ipv6_env_locked", app_js)
+
+            # 7. probe_ipv6_outbound_available detects ENETUNREACH / EADDRNOTAVAIL and healthy global IPv6
+            def _make_fake_sock_cls(connect_side_effect=None, getsockname_ip="2001:db8:1234::1"):
+                class _FakeSock:
+                    def __init__(self, *a, **kw):
+                        pass
+                    def settimeout(self, t):
+                        pass
+                    def connect(self, addr):
+                        if connect_side_effect:
+                            connect_side_effect(addr)
+                    def getsockname(self):
+                        return (getsockname_ip, 12345, 0, 0)
+                    def close(self):
+                        pass
+                return _FakeSock
+
+            for probe_err in (errno.ENETUNREACH, errno.EADDRNOTAVAIL):
+                def _fail_connect(_addr, _e=probe_err):
+                    raise OSError(_e, "IPv6 unavailable")
+                with patch("security_utils.socket.has_ipv6", True), \
+                     patch("security_utils.socket.socket", _make_fake_sock_cls(connect_side_effect=_fail_connect)):
+                    ok_p, reason_p = security_utils.probe_ipv6_outbound_available()
+                    self.assertFalse(ok_p)
+                    self.assertIn("No outbound IPv6 route", reason_p)
+
+            with patch("security_utils.socket.has_ipv6", True), \
+                 patch("security_utils.socket.socket", _make_fake_sock_cls(getsockname_ip="2606:4700:4700::2")):
+                ok_p_good, reason_p_good = security_utils.probe_ipv6_outbound_available()
+                self.assertTrue(ok_p_good)
+                self.assertIn("verified", reason_p_good.lower())
+
+            # 8. seed_bootstrap_data auto-disables when disable_ipv6 is NULL and leaves explicit False untouched
+            gs = db.query(db_mod.GlobalSettings).first()
+            gs.disable_ipv6 = None
+            db.commit()
+            with patch("security_utils.probe_ipv6_outbound_available", return_value=(False, "No route")):
+                main_mod.seed_bootstrap_data()
+            db.expire_all()
+            gs = db.query(db_mod.GlobalSettings).first()
+            self.assertIs(gs.disable_ipv6, True)
+            self.assertTrue(security_utils.is_ipv6_disabled())
+
+            gs.disable_ipv6 = False
+            db.commit()
+            with patch("security_utils.probe_ipv6_outbound_available", return_value=(False, "No route")):
+                main_mod.seed_bootstrap_data()
+            db.expire_all()
+            gs = db.query(db_mod.GlobalSettings).first()
+            self.assertIs(gs.disable_ipv6, False)
+            self.assertFalse(security_utils.is_ipv6_disabled())
+
+            # 9. parse_smtp_exception classifies ENETUNREACH/EADDRNOTAVAIL as transient 451 with IPv6 hint
+            for net_err in (errno.ENETUNREACH, errno.EADDRNOTAVAIL):
+                is_tr, code, msg, is_b = sending_worker.parse_smtp_exception(OSError(net_err, "unreachable"))
+                self.assertTrue(is_tr)
+                self.assertEqual(code, 451)
+                self.assertIn("Disable IPv6", msg)
+                self.assertFalse(is_b)
+
+            # 10. Multi-MX send_direct_mta skips IPv6 on mx2 after mx1 IPv6 fails with Errno 101
+            security_utils.set_runtime_disable_ipv6(False)
+            multi_mx_calls = []
+
+            def _fake_multi_mx_smtp(host, port, timeout=15.0):
+                multi_mx_calls.append(host)
+                if ":" in host:
+                    raise OSError(errno.ENETUNREACH, "Network is unreachable")
+                raise _smtplib.SMTPResponseException(421, b"Temporary deferral")
+
+            with patch("sending_worker.get_mx_records", return_value=["mx1.example.net", "mx2.example.net"]), \
+                 patch(
+                     "sending_worker.resolve_safe_mx_ips",
+                     side_effect=lambda h: (
+                         (True, "", ["142.250.80.26", "2607:f8b0:4004:c07::1a"])
+                         if h == "mx1.example.net"
+                         else (True, "", ["142.250.80.27", "2607:f8b0:4004:c07::1b"])
+                     ),
+                 ), \
+                 patch("sending_worker.smtplib.SMTP", side_effect=_fake_multi_mx_smtp):
+                ok_mm, tr_mm, code_mm, msg_mm, _b_mm = sending_worker.send_direct_mta(item, tenant)
+                self.assertFalse(ok_mm)
+                self.assertTrue(tr_mm)
+                self.assertEqual(code_mm, 421)
+                self.assertIn("Temporary deferral", msg_mm)
+            self.assertEqual(
+                multi_mx_calls,
+                ["142.250.80.26", "2607:f8b0:4004:c07::1a", "142.250.80.27"],
+            )
+
+            # 11. _pinned_urllib3_create_connection tries IPv4 first and preserves IPv4 timeout over IPv6 Errno 101
+            conn_attempts = []
+
+            def _fake_orig_create_conn(address, *a, **kw):
+                ip_val = address[0]
+                conn_attempts.append(ip_val)
+                if ":" in ip_val:
+                    raise OSError(errno.ENETUNREACH, "Network is unreachable")
+                raise TimeoutError("IPv4 connect timed out")
+
+            with patch.object(security_utils, "_ORIG_URLLIB3_CREATE_CONNECTION", side_effect=_fake_orig_create_conn), \
+                 security_utils.pinned_outbound_dns("dual.example.com", ["2607:f8b0:4004:c07::1a", "142.250.80.26"]):
+                with self.assertRaises(TimeoutError):
+                    security_utils._pinned_urllib3_create_connection(("dual.example.com", 443))
+            self.assertEqual(conn_attempts, ["142.250.80.26", "2607:f8b0:4004:c07::1a"])
+        finally:
+            if saved_env is None:
+                os.environ.pop("POLYPRESS_DISABLE_IPV6", None)
+            else:
+                os.environ["POLYPRESS_DISABLE_IPV6"] = saved_env
+            gs = db.query(db_mod.GlobalSettings).first()
+            if gs:
+                gs.disable_ipv6 = saved_db_val
+                db.commit()
+            security_utils.set_runtime_disable_ipv6(saved_db_val)
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

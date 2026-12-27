@@ -20,6 +20,7 @@ import database as db_mod
 from database import init_db, get_db, SessionLocal, User, Tenant, GlobalSettings, utcnow
 import auth as auth_mod
 import proxy_utils
+import security_utils
 from auth import hash_password
 from sending_worker import process_queue, shutdown_sending_worker
 from bounce_worker import bounce_worker_loop
@@ -55,6 +56,15 @@ def seed_bootstrap_data():
             db.commit()
             logger.info("Initialized default Global Settings.")
         proxy_utils.set_runtime_trusted_proxies(getattr(settings, "trusted_proxy_ips", None))
+        if getattr(settings, "disable_ipv6", None) is None:
+            ipv6_ok, ipv6_reason = security_utils.probe_ipv6_outbound_available()
+            settings.disable_ipv6 = not ipv6_ok
+            db.commit()
+            if ipv6_ok:
+                logger.info("IPv6 auto-detection: keeping IPv6 enabled (%s).", ipv6_reason)
+            else:
+                logger.info("IPv6 auto-detection: automatically disabling IPv6 / enabling IPv4-only mode (%s).", ipv6_reason)
+        security_utils.set_runtime_disable_ipv6(bool(getattr(settings, "disable_ipv6", False)))
     except Exception as e:
         logger.error(f"Error seeding bootstrap data: {e}")
     finally:
@@ -389,6 +399,8 @@ def invalidate_index_cache() -> None:
 @event.listens_for(GlobalSettings, "after_update")
 def _on_global_settings_changed(mapper, connection, target):
     proxy_utils.set_runtime_trusted_proxies(getattr(target, "trusted_proxy_ips", None))
+    if getattr(target, "disable_ipv6", None) is not None:
+        security_utils.set_runtime_disable_ipv6(bool(target.disable_ipv6))
     invalidate_index_cache()
 
 

@@ -328,6 +328,7 @@ class GlobalSettings(Base):
     oidc_require_email_verified = Column(Boolean, default=False) # Enforce email_verified claim only when opted in
     mail_server_identity = Column(String, nullable=True) # Domain name for HELO/EHLO handshake
     sending_ip_override = Column(String, nullable=True) # IP override for reverse DNS / SPF diagnostics
+    disable_ipv6 = Column(Boolean, nullable=True, default=None) # Force IPv4-only outbound DNS/connections (None = auto-detect on launch)
     
     # Global Worker & Concurrency Scaling Settings
     max_global_sending_threads = Column(Integer, default=50)

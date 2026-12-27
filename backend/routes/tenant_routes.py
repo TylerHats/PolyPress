@@ -16,6 +16,7 @@ import database as db_mod
 from database import get_db, Tenant, User, GlobalSettings, QueueItem, Subscriber, SuppressionEntry, Campaign, utcnow
 import auth
 import proxy_utils
+import security_utils
 from security_utils import is_safe_mail_host, is_safe_outbound_url
 from suppression_service import add_suppression, get_suppressed_email_set, normalize_email
 
@@ -148,6 +149,8 @@ def _serialize_global_settings_safe(s: GlobalSettings) -> dict:
         "trusted_proxy_env_locked": proxy_utils.is_trust_env_locked(),
         "mail_server_identity": s.mail_server_identity,
         "sending_ip_override": s.sending_ip_override,
+        "disable_ipv6": bool(getattr(s, "disable_ipv6", False)),
+        "disable_ipv6_env_locked": security_utils.is_ipv6_env_locked(),
         "oidc_enabled": s.oidc_enabled,
         "oidc_issuer": s.oidc_issuer,
         "oidc_client_id": s.oidc_client_id,
@@ -329,6 +332,8 @@ def update_global_settings(payload: dict = Body(...), db: Session = Depends(get_
     settings.mail_server_identity = payload.get("mail_server_identity", settings.mail_server_identity)
     if "sending_ip_override" in payload:
         settings.sending_ip_override = payload["sending_ip_override"].strip() if payload["sending_ip_override"] else None
+    if "disable_ipv6" in payload:
+        settings.disable_ipv6 = bool(payload["disable_ipv6"])
     settings.oidc_enabled = new_oidc
     settings.oidc_issuer = payload.get("oidc_issuer", settings.oidc_issuer)
     settings.oidc_client_id = payload.get("oidc_client_id", settings.oidc_client_id)
@@ -400,6 +405,7 @@ def update_global_settings(payload: dict = Body(...), db: Session = Depends(get_
     db.commit()
     db.refresh(settings)
     proxy_utils.set_runtime_trusted_proxies(getattr(settings, "trusted_proxy_ips", None))
+    security_utils.set_runtime_disable_ipv6(getattr(settings, "disable_ipv6", False))
     try:
         from sending_worker import invalidate_global_settings_cache
         invalidate_global_settings_cache()

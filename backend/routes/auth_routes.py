@@ -14,6 +14,7 @@ import database as db_mod
 from database import get_db, User, GlobalSettings, Tenant, utcnow
 import auth
 import proxy_utils
+import security_utils
 import urllib.parse
 from routes.tenant_routes import generate_dkim_keypair
 from security_utils import (
@@ -109,11 +110,21 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    if "disable_ipv6" in payload:
+        disable_ipv6_val = bool(payload["disable_ipv6"])
+    elif settings and getattr(settings, "disable_ipv6", None) is not None:
+        disable_ipv6_val = bool(settings.disable_ipv6)
+    else:
+        ipv6_ok, ipv6_reason = security_utils.probe_ipv6_outbound_available()
+        disable_ipv6_val = not ipv6_ok
+        _logger.info("Setup IPv6 auto-detection: disable_ipv6=%s (%s)", disable_ipv6_val, ipv6_reason)
+
     if not settings:
         settings = GlobalSettings(
             app_name=app_name,
             public_url=payload.get("public_url"),
             trusted_proxy_ips=validated_proxies,
+            disable_ipv6=disable_ipv6_val,
             oidc_enabled=payload.get("oidc_enabled", False),
             oidc_issuer=payload.get("oidc_issuer"),
             oidc_client_id=payload.get("oidc_client_id"),
@@ -126,6 +137,7 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
         settings.public_url = payload.get("public_url")
         if "trusted_proxy_ips" in payload:
             settings.trusted_proxy_ips = validated_proxies
+        settings.disable_ipv6 = disable_ipv6_val
         if "oidc_enabled" in payload:
             settings.oidc_enabled = payload["oidc_enabled"]
         if "oidc_issuer" in payload:
@@ -138,6 +150,7 @@ def run_setup(payload: dict, request: Request, response: Response, db: Session =
             settings.oidc_redirect_url = payload["oidc_redirect_url"]
     db.commit()
     proxy_utils.set_runtime_trusted_proxies(getattr(settings, "trusted_proxy_ips", None))
+    security_utils.set_runtime_disable_ipv6(disable_ipv6_val)
     
     # Create Super Admin User
     admin_pwd_hash = auth.hash_password(admin_password)
