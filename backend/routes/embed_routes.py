@@ -406,7 +406,7 @@ def get_embed_subscribe(
         "compact": "true" if compact else "false",
         "align": align,
     })
-    submit_url = f"/api/embed/subscribe/{list_id}/submit?{submit_params}"
+    submit_url = html_lib.escape(f"/api/embed/subscribe/{list_id}/submit?{submit_params}", quote=True)
     style_block = get_html_style(
         theme=theme,
         accent=accent,

@@ -55,13 +55,13 @@ def expand_trusted_entries(trusted_csv: str) -> list[str]:
     return expanded
 
 
-def validate_trusted_proxies(raw: Optional[str]) -> str:
-    """Validate trusted proxy IPs, CIDRs, *, or presets (loopback/uniquelocal/linklocal)."""
+def _parse_trusted_proxies(raw: Optional[str]) -> tuple[str, str]:
+    """Validate trusted proxy IPs, CIDRs, *, or presets without raising."""
     if raw is None:
-        return DEFAULT_TRUSTED_PROXIES
+        return DEFAULT_TRUSTED_PROXIES, ""
     tokens = [t.strip() for t in str(raw).replace("\n", ",").replace(" ", ",").split(",") if t.strip()]
     if not tokens:
-        return DEFAULT_TRUSTED_PROXIES
+        return DEFAULT_TRUSTED_PROXIES, ""
     normalized: list[str] = []
     for tok in tokens:
         low = tok.lower()
@@ -72,15 +72,23 @@ def validate_trusted_proxies(raw: Optional[str]) -> str:
             normalized.append("*")
             continue
         if tok.isdigit():
-            raise ValueError(
+            return "", (
                 f"Hop count '{tok}' is not permitted. Enter proxy IPs/CIDRs (e.g. 127.0.0.1,172.16.0.0/12) or preset 'uniquelocal'."
             )
         try:
             ipaddress.ip_network(tok, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"Invalid trusted proxy IP/CIDR or preset: '{tok}'") from exc
+        except ValueError:
+            return "", f"Invalid trusted proxy IP/CIDR or preset: '{tok}'"
         normalized.append(tok)
-    return ",".join(normalized)
+    return ",".join(normalized), ""
+
+
+def validate_trusted_proxies(raw: Optional[str]) -> str:
+    """Validate trusted proxy IPs, CIDRs, *, or presets (loopback/uniquelocal/linklocal)."""
+    normalized, error = _parse_trusted_proxies(raw)
+    if error:
+        raise ValueError(error)
+    return normalized
 
 
 def is_trusted_proxy_ip(client_host: Optional[str], trusted_csv: str) -> bool:
@@ -178,12 +186,13 @@ def inspect_proxy_request(
     candidate_error = ""
     eval_trust = active_trust
     if candidate_trust is not None and candidate_trust.strip():
-        try:
-            eval_trust = validate_trusted_proxies(candidate_trust)
-        except ValueError as exc:
+        parsed_trust, parse_error = _parse_trusted_proxies(candidate_trust)
+        if parse_error:
             candidate_valid = False
-            candidate_error = str(exc)
+            candidate_error = parse_error
             eval_trust = DEFAULT_TRUSTED_PROXIES
+        else:
+            eval_trust = parsed_trust
 
     peer_private = False
     if peer and peer != "testclient":
