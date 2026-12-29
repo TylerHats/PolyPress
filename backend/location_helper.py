@@ -1,5 +1,7 @@
 import os
 import re
+import tarfile
+import urllib.parse
 import urllib.request
 import shutil
 import logging
@@ -19,8 +21,7 @@ if db_url.startswith("sqlite:///"):
     if sqlite_dir:
         DATA_DIR = os.path.realpath(sqlite_dir)
 
-GEOIP_DB_PATH = os.path.join(DATA_DIR, "geoip.mmdb")
-GEOIP_MIRROR_URL = "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb"
+GEOIP_DB_PATH = os.getenv("POLYPRESS_GEOIP_DB_PATH") or os.path.join(DATA_DIR, "geoip.mmdb")
 
 _geoip_lock = threading.Lock()
 _geoip_reader = None
@@ -60,24 +61,50 @@ def download_geoip_db():
     global _geoip_download_failed_at
     if os.path.exists(GEOIP_DB_PATH):
         return True
+    license_key = (os.getenv("MAXMIND_LICENSE_KEY") or "").strip()
+    if not license_key:
+        logger.info("Offline GeoIP disabled (no geoip.mmdb present and MAXMIND_LICENSE_KEY not set).")
+        return False
     import time
     if _geoip_download_failed_at and (time.monotonic() - _geoip_download_failed_at < 3600):
         return False
     if not _geoip_download_lock.acquire(blocking=False):
         return os.path.exists(GEOIP_DB_PATH)
+    tmp_archive = f"{GEOIP_DB_PATH}.tar.gz.tmp"
+    tmp_path = f"{GEOIP_DB_PATH}.tmp"
     try:
         if os.path.exists(GEOIP_DB_PATH):
             return True
-        os.makedirs(DATA_DIR, exist_ok=True)
-        logger.info(f"Downloading offline GeoIP database from {GEOIP_MIRROR_URL}...")
+        db_dir = os.path.dirname(os.path.realpath(GEOIP_DB_PATH)) or DATA_DIR
+        os.makedirs(db_dir, exist_ok=True)
+        logger.info("Downloading GeoLite2-City database from official MaxMind endpoint...")
 
+        encoded_key = urllib.parse.quote(license_key, safe="")
+        download_url = (
+            "https://download.maxmind.com/app/geoip_download"
+            f"?edition_id=GeoLite2-City&license_key={encoded_key}&suffix=tar.gz"
+        )
         req = urllib.request.Request(
-            GEOIP_MIRROR_URL,
+            download_url,
             headers={"User-Agent": "PolyPress-Offline-GeoIP/1.0"}
         )
-        tmp_path = f"{GEOIP_DB_PATH}.tmp"
-        with urllib.request.urlopen(req, timeout=20) as response, open(tmp_path, 'wb') as out_file:
+        with urllib.request.urlopen(req, timeout=30) as response, open(tmp_archive, "wb") as out_file:
             shutil.copyfileobj(response, out_file)
+
+        extracted = False
+        with tarfile.open(tmp_archive, mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if member.isfile() and os.path.basename(member.name) == "GeoLite2-City.mmdb":
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    with src, open(tmp_path, "wb") as out_db:
+                        shutil.copyfileobj(src, out_db)
+                    extracted = True
+                    break
+        if not extracted:
+            raise ValueError("GeoLite2-City.mmdb not found in downloaded archive")
+
         # Validate MaxMind DB header/readability before replacing any live database
         with maxminddb.open_database(tmp_path) as check_reader:
             check_reader.get("8.8.8.8")
@@ -87,14 +114,16 @@ def download_geoip_db():
         return True
     except Exception as e:
         _geoip_download_failed_at = time.monotonic()
-        try:
-            if os.path.exists(f"{GEOIP_DB_PATH}.tmp"):
-                os.remove(f"{GEOIP_DB_PATH}.tmp")
-        except Exception:
-            pass
-        logger.error(f"Failed to download offline GeoIP database: {e}")
+        safe_err = str(e).replace(license_key, "***") if license_key else str(e)
+        logger.error(f"Failed to download offline GeoIP database: {safe_err}")
         return False
     finally:
+        for leftover in (tmp_archive, tmp_path):
+            try:
+                if os.path.exists(leftover):
+                    os.remove(leftover)
+            except Exception:
+                pass
         _geoip_download_lock.release()
 
 

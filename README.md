@@ -104,6 +104,12 @@ To cleanly stop background services, delete Python virtual environment packages,
 ./uninstall.sh
 ```
 
+## License
+
+Copyright (C) 2026 Tyler Hatfield.
+
+Released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ---
 
 ### How this project is built:
