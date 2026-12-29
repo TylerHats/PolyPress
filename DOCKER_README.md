@@ -101,6 +101,8 @@ To ensure your database and assets are not lost when updating or restarting the 
 *   `HISTORY_DATABASE_URL`: SQLAlchemy URL of the separate analytics history database (`historical_metrics`). Defaults to `polypress_history.db` next to the main SQLite database (inside `/app/data`). If you override it, keep it on a mounted volume; backups and restores use the path it resolves to.
 *   `POLYPRESS_MAX_BACKUP_MB`: Maximum size in MB of a backup `.zip` accepted by the restore upload endpoint (default `512`; larger uploads get HTTP 413).
 *   `POLYPRESS_OIDC_REQUIRE_EMAIL_VERIFIED`: **Security-relevant.** `true` makes OIDC login fail unless the provider's userinfo contains `email_verified: true`; `false` disables the check; unset defers to the **Require Verified Email Claim** admin toggle (off by default). PolyPress maps OIDC logins to users **by email address**, so with this off an unverified/self-asserted email at your identity provider can be used to sign in as an existing user or bypass the allowed-domain list. Recommended: `true` unless your provider is a closed, admin-managed directory that omits the `email_verified` claim (combine with **Allowed Domains** if leaving it off).
+*   `POLYPRESS_GEOIP_DB_PATH`: Optional path to a local MaxMind-format `.mmdb` database for offline IP geolocation (defaults to `/app/data/geoip.mmdb`). When absent, offline GeoIP stays disabled unless `MAXMIND_LICENSE_KEY` is configured.
+*   `MAXMIND_LICENSE_KEY`: Optional official MaxMind GeoLite2 license key used to download `GeoLite2-City.mmdb` directly from MaxMind when no local `.mmdb` file is present.
 
 ---
 
